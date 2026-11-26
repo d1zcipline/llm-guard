@@ -1,0 +1,16 @@
+export const RULES = [
+  { type: 'ANTHROPIC', re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/gd },
+  { type: 'AWS', re: /\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/gd },
+  { type: 'GITHUB', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{20,255})\b/gd },
+  { type: 'GITLAB', re: /\bglpat-[A-Za-z0-9_-]{20,}\b/gd },
+  { type: 'SLACK', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gd },
+  { type: 'STRIPE', re: /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{20,}\b/gd },
+  { type: 'OPENAI', re: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/gd },
+  { type: 'GOOGLE', re: /\bAIza[0-9A-Za-z_-]{35}\b/gd },
+  { type: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/gd, gate: 'eyJ' },
+  { type: 'GENERIC_ASSIGN', re: /\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\s*[:=]\s*["']?([^\s"',;]{8,})/gid, group: 1 },
+  { type: 'CONNSTRING', re: /\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https|http):\/\/[^:\s/@]+:([^@\s/]+)@/gid, group: 1, gate: '://' },
+  { type: 'EMAIL', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gd, gate: '@' },
+  { type: 'PHONE', re: /(?:\+7|8)\s?\(?\d{3}\)?\s?\d{3}[\s-]?\d{2}[\s-]?\d{2}\b/gd },
+  { type: 'CARD', re: /\b(?:\d{4}[ -]?){3}\d{1,4}\b|\b\d{13,19}\b/gd },
+];

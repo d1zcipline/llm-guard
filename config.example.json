@@ -1,0 +1,13 @@
+{
+  "port": 8787,
+  "mode": "mask",
+  "upstreams": {
+    "anthropic": { "baseURL": "https://api.anthropic.com" },
+    "openai": { "baseURL": "https://api.openai.com/v1" }
+  },
+  "secretFiles": [],
+  "allowlist": [],
+  "blockTypes": [],
+  "maxBodyBytes": 33554432,
+  "upstreamTimeoutMs": 300000
+}

@@ -1,0 +1,4 @@
+test/.tmp/
+audit.jsonl
+.DS_Store
+config.json

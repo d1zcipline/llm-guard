@@ -1,0 +1,20 @@
+# Эксплуатация llm-guard
+
+## Запуск / остановка
+`make start` (в DSH — как background job). Остановить — job_kill/kill. Прокси должен работать во время защищённых сессий. `make health`, `make audit`.
+
+## config.json
+Шаблон `config.example.json` → скопируйте в `config.json` (локальный, в .gitignore).
+port, mode (mask по умолчанию, fail-closed | audit), upstreams.{openai,anthropic}.baseURL, upstreams.tools.baseURL (опционально, default https://api.deepseek.com), secretFiles[] (значения <6 символов пропускаются), allowlist[] (пустая строка/regex → ошибка старта), blockTypes[], enableEntropy(false), maxBodyBytes, upstreamTimeoutMs, auditFile. Валидация: mode∈{audit,mask}, port — целое ≥0, maxBodyBytes/upstreamTimeoutMs — положительные целые, blockTypes/secretFiles — массивы строк, allowlist — непустые строки или {regex} с компилируемым regex, upstreams.{anthropic,openai}.baseURL обязательны. Невалидный конфиг → ошибка старта; читается один раз.
+
+## Режимы
+audit — только лог детектов, трафик не меняется (для выверки allowlist). mask — по умолчанию, маскирование + восстановление. Переключение — правка config.json + рестарт прокси (на лету конфиг не перечитывается).
+
+## Интеграция DSH
+В профиле DSH (`cordis.patch.yml`): `baseURL`-override для Anthropic-маршрута (http://127.0.0.1:8787) и OpenAI-совместимого (http://127.0.0.1:8787/v1, api openai-completions). Через прокси идут оба маршрута и их модели; ключи DSH подставляет сам. web_fetch/web_search работают через `/v1/tools/*` passthrough. Конфиг читается один раз при старте прокси; смена config.json — рестарт прокси (vault очищается), рестарт DSH не нужен.
+
+## Fallback
+Убрать baseURL-override у нужного маршрута → он снова прямой. Переключение модели в пикере — мгновенно. OAuth-маршруты (аккаунт-провайдеры) не защищены.
+
+## Важно
+Перезапуск прокси очищает vault: placeholder старых сессий не восстановятся, а то же значение получит новый случайный placeholder (id не детерминирован от значения) — рестарт между сессиями рекомендуется. Vault без eviction (TTL/LRU нет) — растёт за сессию. Auth и значения секретов не логируются. Ошибки чтения secretFiles пишутся в audit при старте (`{dir:'config',secretFilesLoaded,secretFileWarnings:[{file,reason}]}` — только пути и причины), 413 — `{dir:'req',rejected:413}`.
