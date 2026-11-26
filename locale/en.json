@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LLM guard",
+    "description": "Runs the local llm-guard proxy: masks secrets in outgoing LLM requests and restores them in responses (including SSE and tool-call arguments). Starts the proxy with DSH and stops it on unload; reuses an instance already started manually via make start. Reads config.json (and its secretFiles) next to the package; requests go to the configured upstreams. Requires the profile baseURL overrides pointing at 127.0.0.1:8787. Turning the plugin off stops the DSH-owned proxy: keep a manual instance running or remove the overrides, otherwise requests fail. Config changes need a proxy restart (the vault is cleared)."
+  }
+}

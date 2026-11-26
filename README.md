@@ -9,12 +9,15 @@ Reverse-proxy между DSH (или любым OpenAI/Anthropic-клиенто�
 - Единая точка входа — `Makefile` (`make test`, `make quick`, `make start`).
 
 ## Запуск / остановка
+Два режима, могут сочетаться:
+- **DSH-плагин (нативно):** пакет установлен как бандл в профиль DSH (`index.js` + `cordis.patch.yml`). Прокси поднимается вместе с DSH и гасится при выгрузке/остановке DSH; тумблер — в Plugins. Если прокси уже запущен вручную — плагин переиспользует его и при выгрузке не трогает.
+- **Вручную (Rex/любой терминал, без DSH):**
 ```
 cd llm-guard
-make start            # слушает 127.0.0.1:8787 (config.port)
-make test             # все 85 тестов
+make start            # слушает 127.0.0.1:8787 (config.port), foreground; остановить — Ctrl+C
+make test             # все 88 тестов
 ```
-В DSH запущен как background job. Остановить — job_kill или `kill` процесса. Прокси должен работать во время защищённых сессий.
+Ручной экземпляр переживает перезапуск DSH. Прокси должен работать во время защищённых сессий: если выключить плагин, а baseURL-override оставить — запросы упадут (fail-closed); держите ручной экземпляр или уберите override.
 
 ## config.json
 Шаблон — `config.example.json`: скопируйте в `config.json` (локальный, в .gitignore) и задайте свои `baseURL`.
@@ -37,7 +40,7 @@ make test             # все 85 тестов
 - Зависание тела upstream после заголовков → 504 (не-стрим) / graceful end (стрим); обрыв клиента abort'ит upstream fetch; `retry-after` и `x-request-id` пробрасываются клиенту.
 
 ## Интеграция DSH
-В профиле DSH (`cordis.patch.yml`) задайте `baseURL`-override для нужных провайдеров: Anthropic-маршрут → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1` (`api: openai-completions`). Через прокси идут оба маршрута и их модели; ключи DSH подставляет сам, прокси пробрасывает их upstream. Конфиг читается один раз при старте прокси: смена `config.json` требует рестарта прокси (он очищает vault), рестарт DSH не нужен. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут.
+Прокси поднимает DSH-плагин (бандл `llm-guard`, установка — Plugins > Add plugin, локальная директория пакета) или ручной `make start`. В профиле DSH (`cordis.patch.yml`) задайте `baseURL`-override для нужных провайдеров: Anthropic-маршрут → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1` (`api: openai-completions`). Через прокси идут оба маршрута и их модели; ключи DSH подставляет сам, прокси пробрасывает их upstream. Конфиг читается один раз при старте прокси: смена `config.json` требует рестарта прокси (он очищает vault), рестарт DSH не нужен. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут.
 
 ## Fallback
 Удалить override `baseURL` у нужного маршрута → он снова прямой. Переключение модели/провайдера в пикере — мгновенно.
@@ -53,5 +56,5 @@ make test             # все 85 тестов
 - Модель должна возвращать placeholder дословно для восстановления; пересказ не восстанавливается.
 
 ## Проверено
-- 85 тестов (детект + Unicode/ReDoS/Aho-Corasick, случайные id placeholder, mask/restore обоих протоколов и расширенных полей, SSE split-chunk/порядок stop/finish/holdback, интеграция с mock-upstream: 413/504/tools-upstream/abort, blockTypes/ошибка детектора/audit-инвариант, валидация конфига, fail-closed, audit, regression).
+- 88 тестов (детект + Unicode/ReDoS/Aho-Corasick, случайные id placeholder, mask/restore обоих протоколов и расширенных полей, SSE split-chunk/порядок stop/finish/holdback, интеграция с mock-upstream: 413/504/tools-upstream/abort, blockTypes/ошибка детектора/audit-инвариант, валидация конфига, fail-closed, audit, regression, DSH-плагин: свой запуск/закрытие, переиспользование внешнего, ошибка конфига).
 - Живой canary через DSH на обоих протоколах (Anthropic и OpenAI) — маскирование upstream (audit masked>0, 200), восстановление в tool-call (`echo` получил реальный canary).

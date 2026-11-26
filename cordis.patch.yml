@@ -1,0 +1,4 @@
+- insert:
+    - id: llm-guard
+      name: llm-guard
+      config: {}

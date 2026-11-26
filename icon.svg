@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <mask id="llm-guard-keyhole">
+      <rect width="36" height="36" fill="#fff"/>
+      <circle cx="18" cy="16.5" r="2.4" fill="#000"/>
+      <path d="M16.9 18.2h2.2l0.7 4.6h-3.6z" fill="#000"/>
+    </mask>
+  </defs>
+  <path d="M18 6.5l9 3.2v8.1c0 5.6-3.6 9.6-9 11.7-5.4-2.1-9-6.1-9-11.7V9.7z" fill="#4a7dbd" mask="url(#llm-guard-keyhole)"/>
+</svg>
