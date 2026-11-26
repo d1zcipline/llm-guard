@@ -1,16 +1,40 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { RULES } from './rules.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const projectRoot = path.resolve(here, '..');
+
+const BLOCK_TYPES = new Set([ ...RULES.map(r => r.type), 'PRIVATE_KEY', 'ENTROPY', 'SECRET' ]);
+const KNOWN_KEYS = new Set(['port', 'mode', 'secretFiles', 'allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'auditFile', 'upstreams']);
 
 function requireString(v, msg) {
   if (typeof v !== 'string' || !v) throw new Error('config: ' + msg);
 }
 
+function requireBool(v, msg) {
+  if (typeof v !== 'boolean') throw new Error('config: ' + msg);
+}
+
+function requirePositiveInt(v, msg) {
+  if (!Number.isInteger(v) || v <= 0) throw new Error('config: ' + msg);
+}
+
+function requireUrl(v, msg) {
+  requireString(v, msg);
+  let u;
+  try { u = new URL(v); } catch { throw new Error('config: ' + msg + ' must be a valid URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('config: ' + msg + ' must be http/https URL');
+}
+
 export function normalizeConfig(cfg) {
   const c = { ...cfg };
+  for (const k of Object.keys(cfg || {})) {
+    // A '_' prefix marks a JSON comment (JSON has none); punctual keys are otherwise silent typos
+    if (KNOWN_KEYS.has(k) || k.startsWith('_')) continue;
+    process.emitWarning('config: unknown key "' + k + '" ignored');
+  }
   c.port ??= 8787;
   c.mode ??= 'mask'; // fail-closed: a missing mode must not silently disable masking
   c.secretFiles ??= [];
@@ -18,12 +42,20 @@ export function normalizeConfig(cfg) {
   c.enableEntropy ??= false;
   c.blockTypes ??= [];
   c.maxBodyBytes ??= 33554432;
+  c.maxResponseBytes ??= 67108864;
   c.upstreamTimeoutMs ??= 300000;
+  c.bodyTimeoutMs ??= 30000;
+  c.maxConcurrentRequests ??= 128;
   c.auditFile ??= path.join(projectRoot, 'audit.jsonl');
-  if (!Number.isInteger(c.port) || c.port < 0) throw new Error('config: port must be an integer >= 0');
+  if (!Number.isInteger(c.port) || c.port < 0 || c.port > 65535) throw new Error('config: port must be an integer between 0 and 65535');
   if (!['audit', 'mask'].includes(c.mode)) throw new Error('config: mode must be audit or mask');
-  if (!Number.isInteger(c.maxBodyBytes) || c.maxBodyBytes <= 0) throw new Error('config: maxBodyBytes must be a positive integer');
-  if (!Number.isInteger(c.upstreamTimeoutMs) || c.upstreamTimeoutMs <= 0) throw new Error('config: upstreamTimeoutMs must be a positive integer');
+  requirePositiveInt(c.maxBodyBytes, 'maxBodyBytes must be a positive integer');
+  requirePositiveInt(c.maxResponseBytes, 'maxResponseBytes must be a positive integer');
+  requirePositiveInt(c.upstreamTimeoutMs, 'upstreamTimeoutMs must be a positive integer');
+  requirePositiveInt(c.bodyTimeoutMs, 'bodyTimeoutMs must be a positive integer');
+  requirePositiveInt(c.maxConcurrentRequests, 'maxConcurrentRequests must be a positive integer');
+  requireBool(c.enableEntropy, 'enableEntropy must be a boolean');
+  requireString(c.auditFile, 'auditFile must be a non-empty string');
   if (!Array.isArray(c.allowlist)) throw new Error('config: allowlist must be an array');
   for (const a of c.allowlist) {
     if (typeof a === 'string') {
@@ -38,16 +70,24 @@ export function normalizeConfig(cfg) {
   for (const k of ['secretFiles', 'blockTypes']) {
     if (!Array.isArray(c[k]) || c[k].some(v => typeof v !== 'string')) throw new Error('config: ' + k + ' must be an array of strings');
   }
+  for (const t of c.blockTypes) {
+    if (!BLOCK_TYPES.has(t)) throw new Error('config: blockTypes entry "' + t + '" is not a known secret type');
+  }
   if (!c.upstreams || typeof c.upstreams !== 'object') throw new Error('config: upstreams.anthropic.baseURL and upstreams.openai.baseURL are required');
-  requireString(c.upstreams.anthropic?.baseURL, 'upstreams.anthropic.baseURL is required');
-  requireString(c.upstreams.openai?.baseURL, 'upstreams.openai.baseURL is required');
+  requireUrl(c.upstreams.anthropic?.baseURL, 'upstreams.anthropic.baseURL');
+  requireUrl(c.upstreams.openai?.baseURL, 'upstreams.openai.baseURL');
   if (c.upstreams.tools !== undefined) {
     if (!c.upstreams.tools || typeof c.upstreams.tools !== 'object') throw new Error('config: upstreams.tools.baseURL must be a non-empty string');
-    requireString(c.upstreams.tools.baseURL, 'upstreams.tools.baseURL must be a non-empty string');
+    requireUrl(c.upstreams.tools.baseURL, 'upstreams.tools.baseURL');
   }
   return c;
 }
 
 export function loadConfig(file = path.join(projectRoot, 'config.json')) {
-  return normalizeConfig(JSON.parse(readFileSync(file, 'utf8')));
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  // relative paths in a config belong to the config, not to whatever cwd DSH was launched from
+  const dir = path.dirname(path.resolve(file));
+  if (Array.isArray(raw.secretFiles)) raw.secretFiles = raw.secretFiles.map(f => typeof f === 'string' && !path.isAbsolute(f) ? path.resolve(dir, f) : f);
+  if (typeof raw.auditFile === 'string' && !path.isAbsolute(raw.auditFile)) raw.auditFile = path.resolve(dir, raw.auditFile);
+  return normalizeConfig(raw);
 }

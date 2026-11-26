@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Vault, PLACEHOLDER_RE } from '../src/vault.js';
@@ -235,4 +236,151 @@ test('M-10: readable secretFile still registers and keeps warnings empty', () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+test('A-1: short connstring password is inline only, not a global secret', () => {
+  const v = new Vault();
+  const c = String.fromCharCode(90);
+  const src = 'redis://user:' + c + '@host/db';
+  const masked = maskText(src, v, cfg);
+  assert.ok(!masked.includes(':' + c + '@'));
+  assert.equal(v.size, 1);
+  assert.equal(restoreText(masked, v), src);
+  assert.equal(maskText('a ' + c + ' b', v, cfg), 'a ' + c + ' b');
+});
+
+test('A-2: EMAIL scans linear on dotted input ending in @', () => {
+  const dotted = ('a.'.repeat(15000) + '@');
+  const t0 = process.hrtime.bigint();
+  const spans = findSpans(dotted, new Vault(), cfg);
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.equal(spans.length, 0);
+  assert.ok(ms < 200, 'expected < 200 ms, got ' + ms);
+  assert.deepEqual(findSpans('mail alice@example.com ok', new Vault(), cfg).map(s => s.type), ['EMAIL']);
+});
+
+test('A-3: BEGIN flood without END is linear and a normal PEM still round-trips', () => {
+  const marker = ['-----BEGIN', 'RSA', 'PRIVATE KEY-----'].join(' ');
+  const flood = marker.repeat(Math.ceil(256 * 1024 / marker.length));
+  const t0 = process.hrtime.bigint();
+  const spans = findSpans(flood, new Vault(), cfg);
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(ms < 200, 'expected < 200 ms, got ' + ms);
+  assert.ok(spans.length > 0);
+  const pem = ['-----BEGIN', 'RSA', 'PRIVATE KEY-----'].join(' ') + '\n' + 'MIIBOgIBAAJBAK'.repeat(40) + '\n' + ['-----END', 'RSA', 'PRIVATE KEY-----'].join(' ');
+  const v = new Vault();
+  const det = [];
+  const masked = maskText('k ' + pem + ' e', v, cfg, det);
+  assert.equal(det.length, 1);
+  assert.equal(det[0].type, 'PRIVATE_KEY');
+  assert.ok(!masked.includes('MIIBOgIBAAJBAK'));
+  assert.equal(restoreText(masked, v), 'k ' + pem + ' e');
+});
+
+test('A-4: 8M harsh body under 256M hep does not OOM', () => {
+  const detectUrl = new URL('../src/detect.js', import.meta.url).href;
+  const vaultUrl = new URL('../src/vault.js', import.meta.url).href;
+  const script = [
+    'import { findSpans } from ' + JSON.stringify(detectUrl) + ';',
+    'import { Vault } from ' + JSON.stringify(vaultUrl) + ';',
+    'const text = String.fromCodePoint(0xFF21) + String.fromCodePoint(0xFDFA).repeat(8 * 1024 * 1024);',
+    'const t0 = Date.now();',
+    'findSpans(text, new Vault(), { allowlist: [] });',
+    'console.log(Date.now() - t0);'
+  ].join('\n');
+  const r = spawnSync(process.execPath, ['--max-old-space-size=256', '--input-type=module', '--eval', script], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(r.status, 0, r.stderr);
+  const ms = Number(r.stdout.trim());
+  assert.ok(ms < 5000, 'expected < 5000 ms, got ' + ms);
+});
+
+test('B-1: delta scan matches naive indexOf on random sets', () => {
+  let seed = 7;
+  const nr = n => { seed = (seed * 1103515245 + 12345) & 2147483647; return seed % n; };
+  const alph = 'abcd';
+  for (let round = 0; round < 40; round++) {
+    const v = new Vault();
+    const n = 1 + nr(100);
+    const values = [];
+    for (let i = 0; i < n; i++) {
+      let val = '';
+      const len = 1 + nr(4);
+      for (let j = 0; j < len; j++) val += alph[nr(alph.length)];
+      values.push(val);
+    }
+    let text = '';
+    for (let i = 0; i < 120; i++) text += alph[nr(alph.length)];
+    for (const val of values) {
+      v.register(val, 'SECRET');
+      if (nr(2)) v.exactSpans(text);
+    }
+    const naive = [];
+    for (const [value, ph] of v.byValue.entries()) {
+      const type = v.byPlaceholder.get(ph).type;
+      let i = text.indexOf(value);
+      while (i !== -1) {
+        naive.push([i, i + value.length, value, type].join('|'));
+        i = text.indexOf(value, i + value.length);
+      }
+    }
+    const got = v.exactSpans(text).map(s => [s.start, s.end, s.value, s.type].join('|'));
+    naive.sort();
+    got.sort();
+    assert.deepEqual(got, naive);
+  }
+});
+
+test('B-1: 2000 messages with unique secrets finish well under the old rebuild cost', () => {
+  const v = new Vault();
+  const t0 = process.hrtime.bigint();
+  for (let i = 0; i < 2000; i++) {
+    maskText('password=canary' + String(i).padStart(8, '0') + 'Xy9', v, cfg);
+  }
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(ms < 500, 'expected < 500 ms, got ' + ms);
+});
+
+test('B-2: inline comment is stripped from a secretFile value', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'llm-guard-'));
+  try {
+    const f = join(dir, 'secrets.env');
+    writeFileSync(f, 'KEY = ' + 'sup3rs' + '3cretPass' + ' # prod\n');
+    const v = new Vault();
+    assert.equal(v.loadSecretFiles([f]), 1);
+    assert.ok(v.byValue.has('sup3rs' + '3cretPass'));
+    assert.equal(v.loadWarnings.length, 1);
+    assert.equal(v.loadWarnings[0].skippedComment, 1);
+    assert.equal(v.loadWarnings[0].skippedShort, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('B-2: short comment-suffixed secretFile value warns', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'llm-guard-'));
+  try {
+    const f = join(dir, 'secrets.env');
+    writeFileSync(f, 'KEY = shrt # prod\n');
+    const v = new Vault();
+    assert.equal(v.loadSecretFiles([f]), 0);
+    assert.equal(v.size, 0);
+    assert.equal(v.loadWarnings.length, 1);
+    assert.equal(v.loadWarnings[0].skippedShort, 1);
+    assert.equal(v.loadWarnings[0].skippedComment, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('B-3: placeholder in client text is not re-registered as a secret, restore still works', () => {
+  const v = new Vault();
+  const secret = 'sup3rs3cretPass';
+  const first = maskText('password=' + secret, v, cfg);
+  const ph = v.byValue.get(secret);
+  assert.ok(first.includes(ph));
+  const before = v.size;
+  const again = maskText('password=' + ph, v, cfg);
+  assert.equal(v.size, before);
+  assert.equal(again, 'password=' + ph);
+  assert.equal(restoreText(again, v), 'password=' + secret);
+});
+
+test('C-10: invalid allowlist regex fails closed', () => {
+  assert.throws(() => findSpans('key ' + AWS, new Vault(), { allowlist: [{}] }), /allowlist/);
+  assert.throws(() => findSpans('key ' + AWS, new Vault(), { allowlist: [{ regex: 7 }] }), /allowlist/);
 });

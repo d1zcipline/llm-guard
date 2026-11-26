@@ -1,9 +1,14 @@
 {
+  "_comment": "Relative secretFiles/auditFile paths resolve from this file's directory. /v1/tools/* is fail-closed: add \"tools\": { \"baseURL\": \"https://<provider>\" } under upstreams only for the provider whose key you use; without it those routes return 403.",
   "port": 8787,
   "mode": "mask",
   "upstreams": {
-    "anthropic": { "baseURL": "https://api.anthropic.com" },
-    "openai": { "baseURL": "https://api.openai.com/v1" }
+    "anthropic": {
+      "baseURL": "https://api.anthropic.com"
+    },
+    "openai": {
+      "baseURL": "https://api.openai.com/v1"
+    }
   },
   "secretFiles": [],
   "allowlist": [],

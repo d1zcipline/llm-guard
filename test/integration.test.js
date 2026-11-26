@@ -403,7 +403,12 @@ test('GET / health and GET /v1/models proxying', async () => {
   try {
     const h = await fetch('http://' + HOST + ':' + env.port + '/');
     assert.equal(h.status, 200);
-    assert.deepEqual(await h.json(), { ok: true, mode: 'mask', vaultSize: 3 });
+    const hj = await h.json();
+    assert.equal(hj.ok, true);
+    assert.equal(hj.guard, 'llm-guard');
+    assert.equal(typeof hj.version, 'string');
+    assert.equal(hj.mode, 'mask');
+    assert.equal(hj.vaultSize, 3);
 
     const m = await fetch('http://' + HOST + ':' + env.port + '/v1/models');
     assert.equal(m.status, 200);

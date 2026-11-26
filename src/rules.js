@@ -10,7 +10,7 @@ export const RULES = [
   { type: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/gd, gate: 'eyJ' },
   { type: 'GENERIC_ASSIGN', re: /\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\s*[:=]\s*["']?([^\s"',;]{8,})/gid, group: 1 },
   { type: 'CONNSTRING', re: /\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https|http):\/\/[^:\s/@]+:([^@\s/]+)@/gid, group: 1, gate: '://' },
-  { type: 'EMAIL', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gd, gate: '@' },
+  { type: 'EMAIL', re: /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}/gd, gate: '@' },
   { type: 'PHONE', re: /(?:\+7|8)\s?\(?\d{3}\)?\s?\d{3}[\s-]?\d{2}[\s-]?\d{2}\b/gd },
   { type: 'CARD', re: /\b(?:\d{4}[ -]?){3}\d{1,4}\b|\b\d{13,19}\b/gd },
 ];

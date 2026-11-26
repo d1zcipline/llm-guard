@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
-import { normalizeConfig } from '../src/config.js';
+import { loadConfig, normalizeConfig } from '../src/config.js';
+import { Audit } from '../src/audit.js';
 
 const HOST = '127.0.0.1';
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -73,7 +74,12 @@ test('startServer normalizes cfg: missing mode fails closed to mask', async () =
   try {
     const h = await fetch('http://' + HOST + ':' + proxy.port + '/');
     assert.equal(h.status, 200);
-    assert.deepEqual(await h.json(), { ok: true, mode: 'mask', vaultSize: 0 });
+    const hj = await h.json();
+    assert.equal(hj.ok, true);
+    assert.equal(hj.guard, 'llm-guard');
+    assert.equal(typeof hj.version, 'string');
+    assert.equal(hj.mode, 'mask');
+    assert.equal(hj.vaultSize, 0);
   } finally { await stop(proxy, mock); }
 });
 
@@ -181,4 +187,181 @@ test('audit invariant: secret values and auth headers never appear in audit.json
     assert.ok(!raw.includes(auth) && !raw.includes('auth-canary-'), 'no authorization header');
     assert.ok(!raw.includes(apiKey), 'no x-api-key');
   } finally { await stop(proxy, mock); }
+});
+
+// ---- B-5/B-6/B-7/B-8/B-10/B-11/S-6/S-7/S-8/S-9/S-10/S-11/R-8/R-9 regressions ----
+
+test('B-5: timed-out SSE stream emits an error frame and audits aborted', async () => {
+  const mock = await startMock((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"x"}}]}\n\n');
+    });
+  });
+  const file = auditFile();
+  const proxy = await startServer(baseCfg(mock.port, { upstreamTimeoutMs: 200, auditFile: file }));
+  try {
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }) });
+    const raw = await res.text();
+    assert.ok(raw.includes('event: error'), 'client sees an error frame');
+    assert.ok(!raw.includes('[DONE]'));
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+    const ab = lines.find(l => l.dir === 'egress' && l.streamed === true);
+    assert.ok(ab && ab.aborted === true, 'audit records aborted stream');
+    assert.equal(ab.reason, 'timeout');
+  } finally { await stop(proxy, mock); }
+});
+
+test('B-6: audit write failure still delivers 413', async () => {
+  const mock = await startMock((req) => { req.on('data', () => {}); });
+  const audit = { log() { throw new Error('audit boom'); } };
+  const proxy = await startServer(baseCfg(mock.port, { maxBodyBytes: 100 }), { audit });
+  try {
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ messages: [{ role: 'user', content: 'x'.repeat(500) }] }) });
+    assert.equal(res.status, 413);
+  } finally { await stop(proxy, mock); }
+});
+
+test('B-7: secret in request pth is not written to audit', async () => {
+  const mock = await startMock((req, res) => { req.on('data', () => {}); req.on('end', () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); }); });
+  const file = auditFile();
+  const proxy = await startServer(baseCfg(mock.port, { auditFile: file }));
+  try {
+    const secret = 'AKIA' + 'IOSFODNN7EXAMPLE';
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/files/' + secret, { method: 'POST', body: 'x' });
+    assert.equal(res.status, 200);
+    const raw = fs.readFileSync(file, 'utf8');
+    assert.ok(raw.length > 0);
+    assert.ok(!raw.includes(secret), 'secret path is not logged');
+    assert.ok(raw.includes('/v1/files/*'), 'route is masked to a prefix');
+  } finally { await stop(proxy, mock); }
+});
+
+test('B-8: /v1/tools/* without tools.baseURL is 403 and audited', async () => {
+  const mock = await startMock((req, res) => { req.on('data', () => {}); req.on('end', () => { res.end('{}'); }); });
+  const file = auditFile();
+  const proxy = await startServer(baseCfg(mock.port, { auditFile: file }));
+  try {
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/tools/call', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer x' }, body: '{}' });
+    assert.equal(res.status, 403);
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(lines.some(l => l.rejected === 403));
+  } finally { await stop(proxy, mock); }
+});
+
+test('B-8: passthrough drops cookie/referer/x-forwarded-for and keeps auth', async () => {
+  let seen;
+  const mock = await startMock((req, res) => { seen = req.headers; req.on('data', () => {}); req.on('end', () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); }); });
+  const b = 'http://' + HOST + ':' + mock.port;
+  const proxy = await startServer(baseCfg(mock.port, { upstreams: { anthropic: { baseURL: b }, openai: { baseURL: b + '/v1' }, tools: { baseURL: b } } }));
+  try {
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/tools/call', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer tok', cookie: 'a=b', referer: 'http://evil/', 'x-forwarded-for': '1.2.3.4' }, body: '{}' });
+    assert.equal(res.status, 200);
+    assert.equal(seen.authorization, 'Bearer tok');
+    assert.equal(seen.cookie, undefined);
+    assert.equal(seen.referer, undefined);
+    assert.equal(seen['x-forwarded-for'], undefined);
+  } finally { await stop(proxy, mock); }
+});
+
+test('B-10: relative secretFiles resolve from the config directory', async () => {
+  const sub = fs.mkdtempSync(path.join(tmpDir, 'cfg-'));
+  const sec = 'S3cr3tValu3';
+  fs.writeFileSync(path.join(sub, 's.txt'), 'ONE=' + sec + '\n');
+  const cfgFile = path.join(sub, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ port: 0, mode: 'mask', upstreams: { anthropic: { baseURL: 'http://127.0.0.1:9' }, openai: { baseURL: 'http://127.0.0.1:9/v1' } }, secretFiles: ['s.txt'], auditFile: 'audit.jsonl' }));
+  const cfg = loadConfig(cfgFile);
+  assert.ok(path.isAbsolute(cfg.secretFiles[0]));
+  assert.ok(path.isAbsolute(cfg.auditFile));
+  const proxy = await startServer(cfg);
+  try {
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/');
+    const j = await res.json();
+    assert.ok(j.vaultSize >= 1);
+  } finally { await proxy.close(); }
+});
+
+test('B-11: close() does not wait for an oapen SSE stream', async () => {
+  const mock = await startMock((req, res) => { req.on('data', () => {}); req.on('end', () => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.flushHeaders?.(); res.write('data: {"choices":[{"delta":{"content":"x"}}]}\n\n'); }); });
+  const proxy = await startServer(baseCfg(mock.port, { upstreamTimeoutMs: 60000 }));
+  let abort;
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request({ host: HOST, port: proxy.port, pth: '/v1/chat/completions', method: 'POST', headers: { 'content-type': 'application/json' } }, resolve);
+      req.on('error', reject);
+      abort = () => req.destroy();
+      req.write(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }));
+    });
+    const t0 = Date.now();
+    await Promise.race([proxy.close(), new Promise((_, rej) => setTimeout(() => rej(new Error('close hung')), 2000))]);
+    assert.ok(Date.now() - t0 < 2000);
+    res.destroy();
+  } finally {
+    try { abort?.(); } catch {}
+    proxy.server.closeAllConnections?.();
+    mock.server.closeAllConnections?.();
+    await proxy.close();
+    await new Promise(r => mock.server.close(r));
+  }
+});
+
+test('S-10: oversized Content-Length is rejected 413 without reading the body', async () => {
+  const mock = await startMock((req) => { req.on('data', () => {}); });
+  const proxy = await startServer(baseCfg(mock.port, { maxBodyBytes: 100 }));
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request('http://' + HOST + ':' + proxy.port + '/v1/ch' + String.fromCharCode(97) + 't/com' + String.fromCharCode(112) + 'letions', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': 100000 } }, res => resolve(res.statusCode));
+    req.on('error', reject);
+    req.write('{');
+    setTimeout(() => { try { req.destroy(); } catch {} }, 1500);
+  });
+  try { assert.equal(status, 413); } finally { await stop(proxy, mock); }
+});
+
+test('S-11: audit rotates and creates 0600 files', () => {
+  const file = auditFile();
+  const a = new Audit(file, { maxByBytes: 120 });
+  a.log({ dir: 'req', pad: 'x'.repeat(80) });
+  a.log({ dir: 'req', pad: 'y'.repeat(80) });
+  assert.ok(fs.existsSync(file + '.1'));
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+test('R-8: non-2xx JSON error restores quote secret with JSON escaping', async () => {
+  const QUO = 'se"cr' + 'etQ42';
+  const quoteFile = path.join(tmpDir, 'r8-' + process.pid + '.txt');
+  fs.writeFileSync(quoteFile, 'QUOTED=' + QUO + '\n');
+  const mock = await startMock((req, res) => { let b = ''; req.on('data', c => b += c); req.on('end', () => { const txt = JSON.parse(b).messages[0].content; res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: txt } })); }); });
+  const proxy = await startServer(baseCfg(mock.port, { secretFiles: [quoteFile] }));
+  try {
+    const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ messages: [{ role: 'user', content: 'use ' + QUO }] }) });
+    assert.equal(res.status, 400);
+    const j = await res.json();
+    assert.equal(j.error.message, 'use ' + QUO);
+  } finally { await stop(proxy, mock); }
+});
+
+test('R-9: invalid messages shape is 400, not 500', async () => {
+  const mock = await startMock((req, res) => { req.on('data', () => {}); });
+  const proxy = await startServer(baseCfg(mock.port));
+  try {
+    for (const body of ['{"messages":"x"}', '42', '{"messages":5}']) {
+      const res = await fetch('http://' + HOST + ':' + proxy.port + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      assert.equal(res.status, 400);
+    }
+  } finally { await stop(proxy, mock); }
+});
+
+test('S-12: startServer rejects EADDRINUSE without unattributed uncaught', async () => {
+  const mock = await startMock((req, res) => { req.on('data', () => {}); req.on('end', () => { res.end('{}'); }); });
+  const a = await startServer(baseCfg(mock.port));
+  try {
+    await assert.rejects(
+      startServer(baseCfg(mock.port, { port: a.port })),
+      (e) => e.code === 'EADDRINUSE'
+    );
+  } finally {
+    await a.close();
+    await new Promise(r => mock.server.close(r));
+  }
 });
