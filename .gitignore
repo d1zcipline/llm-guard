@@ -3,3 +3,4 @@ audit.jsonl
 .DS_Store
 config.json
 .guard-token
+.guard-overrides.json

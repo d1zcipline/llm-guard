@@ -6,6 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition } from '../index.js';
+import { overridePlan, applyOverrides, removeOverrides } from '../src/overrides.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageDir = path.join(here, '..');
@@ -234,4 +235,107 @@ test('apply stays proxy-only when skills/tools services are absent', async () =>
   const port = await freePort();
   await apply(ctx, { configPath: writeOpsConfig('tool-nosvc.json', port) });
   await ctx.dispose();
+});
+
+// --- stage 4: override automation through a mock config editor ---
+function mockEditor(rows) {
+  const edits = [];
+  return {
+    edits,
+    entries: () => Object.keys(rows).map(id => ({ options: { id, name: id, config: rows[id].config } })),
+    configuration: () => Object.keys(rows).map(id => ({ entry: { options: { id, config: rows[id].config } }, inherited: rows[id].inherited ?? {}, override: rows[id].override ?? {} })),
+    async edit(entry, change) {
+      const r = rows[entry.options.id];
+      if (r.failEdit) throw new Error('higher layer overrides this entry');
+      const next = change(structuredClone(r.config ?? {}), structuredClone(r.inherited ?? {}));
+      r.config = next;
+      r.override = next;
+      edits.push({ id: entry.options.id, next });
+    },
+  };
+}
+const configsOf = editor => editor.configuration().map(c => ({ id: c.entry.options.id, config: c.entry.options.config, override: c.override }));
+
+function overrideRows() {
+  return {
+    'llm-deepseek': { config: { baseURL: 'https://api.deepseek.com', apiKeyEnv: 'DEEPSEEK_API_KEY' }, override: { baseURL: 'https://api.deepseek.com', apiKeyEnv: 'DEEPSEEK_API_KEY' } },
+    'llm-pi-ai': {
+      config: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', models: [{ id: 'm' }] }, anth: { api: 'anthropic-messages', baseURL: 'https://api.anthropic.com' }, noapi: { baseURL: 'https://x.example' }, guarded: { api: 'openai-completions', baseURL: `${ROOT}/v1` } } },
+      override: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', models: [{ id: 'm' }] }, anth: { api: 'anthropic-messages', baseURL: 'https://api.anthropic.com' }, noapi: { baseURL: 'https://x.example' }, guarded: { api: 'openai-completions', baseURL: `${ROOT}/v1` } } },
+    },
+  };
+}
+
+test('overridePlan picks configurable routes, skips guarded and unknown protocols', () => {
+  const rows = overrideRows();
+  const editor = mockEditor(rows);
+  const plan = overridePlan(configsOf(editor), PORT);
+  const byRoute = Object.fromEntries(plan.map(p => [p.route, p]));
+  assert.equal(byRoute['llm-deepseek'].url, ROOT);
+  assert.equal(byRoute['llm-deepseek'].own, true);
+  assert.equal(byRoute['llm-pi-ai:gw'].url, `${ROOT}/v1`);
+  assert.equal(byRoute['llm-pi-ai:anth'].url, ROOT);
+  assert.match(byRoute['llm-pi-ai:noapi'].skip, /api/);
+  assert.match(byRoute['llm-pi-ai:guarded'].skip, /guarded/);
+  const filtered = overridePlan(configsOf(editor), PORT, ['llm-pi-ai:gw']);
+  assert.deepEqual(filtered.map(p => p.route), ['llm-pi-ai:gw']);
+});
+
+test('applyOverrides preserves unrelated fields, saves state, and is idempotent', async () => {
+  const rows = overrideRows();
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-state.json`);
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-deepseek', 'llm-pi-ai:gw', 'llm-pi-ai:anth']);
+  assert.equal(rows['llm-deepseek'].config.baseURL, ROOT);
+  assert.equal(rows['llm-deepseek'].config.apiKeyEnv, 'DEEPSEEK_API_KEY');
+  assert.equal(rows['llm-pi-ai'].config.providers.gw.baseURL, `${ROOT}/v1`);
+  assert.deepEqual(rows['llm-pi-ai'].config.providers.gw.models, [{ id: 'm' }]);
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state['llm-deepseek'].previous, 'https://api.deepseek.com');
+  assert.equal(state['llm-pi-ai:gw'].own, true);
+  const again = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(again.applied, []);
+  assert.equal(again.skipped.length, 5);
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('removeOverrides restores own previous values and drops unowned keys', async () => {
+  const rows = overrideRows();
+  rows['llm-deepseek'] = { config: { baseURL: 'https://catalog.example' }, inherited: { baseURL: 'https://catalog.example' }, override: {} };
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-state2.json`);
+  await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['llm-deepseek'].own, false);
+  const res = await removeOverrides({ editor, stateFile });
+  assert.deepEqual(res.restored, ['llm-deepseek', 'llm-pi-ai:gw', 'llm-pi-ai:anth']);
+  assert.ok(!('baseURL' in rows['llm-deepseek'].config), 'unowned key is dropped, inherited default applies');
+  assert.equal(rows['llm-pi-ai'].config.providers.gw.baseURL, 'https://gw.example/v1');
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), {});
+  assert.deepEqual((await removeOverrides({ editor, stateFile })).restored, []);
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('a rejected edit surfaces and leaves a restore path in the state', async () => {
+  const rows = overrideRows();
+  rows['llm-deepseek'].failEdit = true;
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-state3.json`);
+  await assert.rejects(applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile }), /higher layer/);
+  assert.ok(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['llm-deepseek']);
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('llm_guard tool: override actions need an editor and report its errors', async () => {
+  const noEditor = guardToolDefinition({ configPath: writeOpsConfig('ov-noeditor.json', 8787), readConfigs: () => [], tokenFile });
+  assert.match((await noEditor.execute({ action: 'apply-overrides' })).error, /config editor unavailable/);
+  const rows = overrideRows();
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-state4.json`);
+  const tool = guardToolDefinition({ configPath: writeOpsConfig('ov-tool.json', PORT), readConfigs: () => configsOf(editor), tokenFile, getEditor: () => editor, stateFile });
+  const res = await tool.execute({ action: 'apply-overrides', routes: ['llm-pi-ai:gw'] });
+  assert.deepEqual(res.applied, ['llm-pi-ai:gw']);
+  const back = await tool.execute({ action: 'remove-overrides' });
+  assert.deepEqual(back.restored, ['llm-pi-ai:gw']);
+  fs.rmSync(stateFile, { force: true });
 });

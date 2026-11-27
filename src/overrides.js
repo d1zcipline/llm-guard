@@ -1,0 +1,112 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+
+// Which provider routes point at the guard. configs: live row configs [{id, config, override}].
+export function routeSummary(configs, port) {
+  const root = `http://127.0.0.1:${port}`;
+  const routes = [];
+  for (const { id, config } of configs ?? []) {
+    if (id === 'llm-deepseek') routes.push({ route: id, baseURL: config?.baseURL ?? null });
+    if (id === 'llm-pi-ai') {
+      for (const [name, p] of Object.entries(config?.providers ?? {})) routes.push({ route: `${id}:${name}`, baseURL: p?.baseURL ?? null });
+    }
+  }
+  return routes.map(r => ({ ...r, guarded: r.baseURL === root || r.baseURL === `${root}/v1` }));
+}
+
+const OPENAI_APIS = new Set(['openai-completions', 'openai-responses']);
+
+// Pure plan of what apply-overrides would change; guarded routes and unknown protocols are skipped, never guessed.
+export function overridePlan(configs, port, routes) {
+  const root = `http://127.0.0.1:${port}`;
+  const want = routes ? new Set(routes) : null;
+  const plan = [];
+  for (const { id, config, override } of configs ?? []) {
+    if (id === 'llm-deepseek') {
+      if (want && !want.has(id)) continue;
+      const previous = config?.baseURL ?? null;
+      if (previous === root) { plan.push({ route: id, skip: 'already guarded' }); continue; }
+      plan.push({ route: id, entryId: id, url: root, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
+    }
+    if (id === 'llm-pi-ai') {
+      for (const [name, p] of Object.entries(config?.providers ?? {})) {
+        const route = `${id}:${name}`;
+        if (want && !want.has(route)) continue;
+        const url = p?.api === 'anthropic-messages' ? root : OPENAI_APIS.has(p?.api) ? `${root}/v1` : null;
+        if (!url) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
+        const previous = p?.baseURL ?? null;
+        if (previous === url) { plan.push({ route, skip: 'already guarded' }); continue; }
+        const own = Object.hasOwn((override ?? {}).providers ?? {}, name) && Object.hasOwn((override ?? {}).providers?.[name] ?? {}, 'baseURL');
+        plan.push({ route, entryId: id, provider: name, url, previous, own });
+      }
+    }
+  }
+  return plan;
+}
+
+function readState(file) {
+  let raw;
+  try { raw = readFileSync(file, 'utf8'); } catch (e) { if (e?.code === 'ENOENT') return {}; throw e; }
+  try { const j = JSON.parse(raw); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; }
+  catch { throw new Error('llm-guard: override state is corrupt: ' + file); }
+}
+
+function writeState(file, state) { writeFileSync(file, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 }); }
+
+// Point the planned routes at the guard through the profile config editor, saving previous values for restore.
+// State is written before the edits so a failed edit still leaves a restore path.
+export async function applyOverrides({ editor, configs, port, routes, stateFile }) {
+  const plan = overridePlan(configs, port, routes);
+  const skipped = plan.filter(p => p.skip);
+  const changes = plan.filter(p => !p.skip);
+  if (!changes.length) return { applied: [], skipped };
+  const state = readState(stateFile);
+  for (const p of changes) state[p.route] = { previous: p.previous, own: p.own };
+  writeState(stateFile, state);
+  const applied = [];
+  for (const p of changes) {
+    const entry = editor.entries().find(e => e.options.id === p.entryId);
+    if (!entry) throw new Error('llm-guard: config entry not found: ' + p.entryId);
+    await editor.edit(entry, (current, inherited) => {
+      const merged = { ...inherited, ...current };
+      if (p.provider) {
+        const providers = { ...merged.providers };
+        providers[p.provider] = { ...providers[p.provider], baseURL: p.url };
+        return { ...merged, providers };
+      }
+      return { ...merged, baseURL: p.url };
+    });
+    applied.push(p.route);
+  }
+  return { applied, skipped };
+}
+
+// Restore the saved previous Base URLs (or drop the key when the profile did not own it); idempotent.
+export async function removeOverrides({ editor, stateFile }) {
+  const state = readState(stateFile);
+  const restored = [];
+  for (const route of Object.keys(state)) {
+    const { previous, own } = state[route];
+    const entryId = route.split(':')[0];
+    const provider = route.includes(':') ? route.slice(entryId.length + 1) : null;
+    const entry = editor.entries().find(e => e.options.id === entryId);
+    if (!entry) throw new Error('llm-guard: config entry not found: ' + entryId);
+    await editor.edit(entry, (current, inherited) => {
+      const merged = { ...inherited, ...current };
+      const restore = obj => {
+        const next = { ...obj };
+        if (own && previous != null) next.baseURL = previous; else delete next.baseURL;
+        return next;
+      };
+      if (provider) {
+        const providers = { ...merged.providers };
+        providers[provider] = restore(providers[provider] ?? {});
+        return { ...merged, providers };
+      }
+      return restore(merged);
+    });
+    delete state[route];
+    writeState(stateFile, state);
+    restored.push(route);
+  }
+  return { restored };
+}

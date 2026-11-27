@@ -3,6 +3,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, guardTokenPath, readGuardToken, guardAuthProof } from './src/config.js';
+import { routeSummary, applyOverrides, removeOverrides } from './src/overrides.js';
+export { routeSummary, overridePlan } from './src/overrides.js';
 import { startServer } from './src/server.js';
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
@@ -48,19 +50,6 @@ export function initConfig(configPath) {
   return { created: true, path: target };
 }
 
-// Which provider routes point at the guard. configs: live row configs [{id, config}] (configEditor.entries()).
-export function routeSummary(configs, port) {
-  const root = `http://127.0.0.1:${port}`;
-  const routes = [];
-  for (const { id, config } of configs ?? []) {
-    if (id === 'llm-deepseek') routes.push({ route: id, baseURL: config?.baseURL ?? null });
-    if (id === 'llm-pi-ai') {
-      for (const [name, p] of Object.entries(config?.providers ?? {})) routes.push({ route: `${id}:${name}`, baseURL: p?.baseURL ?? null });
-    }
-  }
-  return routes.map(r => ({ ...r, guarded: r.baseURL === root || r.baseURL === `${root}/v1` }));
-}
-
 // One diagnosis shared by the agent tool and the UI; pure so every case is testable without DSH.
 // health: probeGuard result (null = nothing answers, {foreign} = unauthenticated, {guard,mode,version} = verified).
 export function doctorFindings({ health, cfg, routes, configError }) {
@@ -90,19 +79,24 @@ export async function guardStatus({ port, token, configs }) {
 function readRowConfigs(ctx) {
   const editor = ctx.get('configEditor');
   if (!editor) return null;
-  try { return editor.entries().map(e => ({ id: e.options.id, config: e.options.config })); } catch { return null; }
+  try {
+    // configuration() separates the profile's own override from inherited layers — overridePlan needs both.
+    if (typeof editor.configuration === 'function') return editor.configuration().map(c => ({ id: c.entry.options.id, config: c.entry.options.config, override: c.override }));
+    return editor.entries().map(e => ({ id: e.options.id, config: e.options.config, override: e.options.config }));
+  } catch { return null; }
 }
 
 // Plain ToolDefinition (raw JSON Schema, no dsh-tools import: the bundle stays zero-dep).
-export function guardToolDefinition({ configPath, readConfigs, tokenFile }) {
+export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEditor, stateFile }) {
   return {
     name: 'llm_guard',
-    description: 'Inspect and set up the local llm-guard secret-masking proxy. action=status: running guard health and which provider routes point at it. action=doctor: the same plus findings with remedies (unprotected traffic, fail-closed overrides, mode mismatch, config problems). action=init-config: create config.json from the bundled example; never overwrites an existing file.',
+    description: 'Inspect and set up the local llm-guard secret-masking proxy. action=status: running guard health and which provider routes point at it. action=doctor: the same plus findings with remedies (unprotected traffic, fail-closed overrides, mode mismatch, config problems). action=init-config: create config.json from the bundled example; never overwrites an existing file. action=apply-overrides / remove-overrides: point provider route Base URLs at the guard, or restore the saved previous values, through the profile config editor; call these only when the user explicitly asked to change routing.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'doctor', 'init-config'], description: 'Operation to perform.' },
+        action: { type: 'string', enum: ['status', 'doctor', 'init-config', 'apply-overrides', 'remove-overrides'], description: 'Operation to perform.' },
         configPath: { type: 'string', description: 'Guard config.json path; relative paths resolve from the llm-guard package directory. Omit for the plugin row configPath or the package default.' },
+        routes: { type: 'array', items: { type: 'string' }, description: 'Route ids for apply-overrides: llm-deepseek, llm-pi-ai:<provider>. Omit for all configurable routes; guarded routes and unknown protocols are skipped.' },
       },
       required: ['action'],
     },
@@ -121,6 +115,15 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile }) {
       let cfg = null;
       let configError = null;
       try { cfg = loadPluginConfig(resolveConfigPath(cfgPath)); } catch (e) { configError = e.message; }
+      if (args.action === 'apply-overrides' || args.action === 'remove-overrides') {
+        const editor = getEditor?.();
+        if (!editor) return { error: 'config editor unavailable in this profile; change Base URL in Settings → Models manually' };
+        if (configError) return { error: configError };
+        try {
+          if (args.action === 'apply-overrides') return await applyOverrides({ editor, configs: readConfigs?.() ?? [], port: cfg.port, routes: args.routes, stateFile });
+          return await removeOverrides({ editor, stateFile });
+        } catch (e) { return { error: e.message }; }
+      }
       const port = cfg?.port ?? 8787;
       const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null });
       const base = { configError, port, health: status.health, routes: status.routes };
@@ -318,6 +321,8 @@ export async function apply(ctx, config = {}) {
         configPath: row.configPath,
         readConfigs: () => readRowConfigs(ctx),
         tokenFile: resolveTokenFile(),
+        getEditor: () => ctx.get('configEditor'),
+        stateFile: path.join(packageDir, '.guard-overrides.json'),
       })));
     }
     return () => { for (const d of disposers.reverse()) d(); };
