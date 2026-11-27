@@ -1,4 +1,5 @@
 .PHONY: test quick start health audit
+PORT ?= 8787
 test:
 	node --test test/
 quick:
@@ -6,6 +7,6 @@ quick:
 start:
 	node src/server.js
 health:
-	curl -s http://127.0.0.1:8787/
+	curl -s http://127.0.0.1:$(PORT)/
 audit:
 	tail -20 audit.jsonl

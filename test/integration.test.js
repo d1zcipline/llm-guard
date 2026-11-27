@@ -408,7 +408,7 @@ test('GET / health and GET /v1/models proxying', async () => {
     assert.equal(hj.guard, 'llm-guard');
     assert.equal(typeof hj.version, 'string');
     assert.equal(hj.mode, 'mask');
-    assert.equal(hj.vaultSize, 3);
+    assert.ok(!('vaultSize' in hj), 'health no longer exposes vaultSize');
 
     const m = await fetch('http://' + HOST + ':' + env.port + '/v1/models');
     assert.equal(m.status, 200);

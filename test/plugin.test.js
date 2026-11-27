@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { apply } from '../index.js';
+import { apply, rowConfig, startHealthWatchdog } from '../index.js';
 import { startServer } from '../src/server.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -12,11 +12,25 @@ const packageDir = path.join(here, '..');
 const ownVersion = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8')).version;
 const tmpDir = path.join(here, '.tmp');
 fs.mkdirSync(tmpDir, { recursive: true });
+// Per-process names: two parallel runs share .tmp, and racing on one config file corrupts both (P2-9).
+const runId = `${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
+
+// Ports are OS-assigned: fixed stand ports made two parallel test runs fight for them (P2-9).
+async function freePort() {
+  const server = http.createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
 
 // Minimal cordis-like ctx: effect bodies may be async and return a disposer. `logs` records what the plugin tells the operator.
-function fakeCtx(logs = []) {
+function fakeCtx(logs = [], { throwOn = null } = {}) {
   const disposers = [];
-  const record = level => (...args) => logs.push({ level, args });
+  const record = level => (...args) => {
+    logs.push({ level, args });
+    if (level === throwOn) throw new Error('exporter boom');
+  };
   return {
     logs,
     logger: () => ({ info: record('info'), warn: record('warn'), error: record('error'), debug() {} }),
@@ -26,12 +40,12 @@ function fakeCtx(logs = []) {
 }
 
 function writeConfig(name, port, extra = {}) {
-  const file = path.join(tmpDir, name);
+  const file = path.join(tmpDir, `${runId}-${name}`);
   fs.writeFileSync(file, JSON.stringify({
     port,
     mode: 'mask',
     upstreams: { anthropic: { baseURL: 'http://127.0.0.1:9' }, openai: { baseURL: 'http://127.0.0.1:9' } },
-    auditFile: path.join(tmpDir, 'plugin-audit.jsonl'),
+    auditFile: path.join(tmpDir, `${runId}-plugin-audit.jsonl`),
     ...extra,
   }));
   return file;
@@ -39,30 +53,35 @@ function writeConfig(name, port, extra = {}) {
 
 const health = async port => (await fetch(`http://127.0.0.1:${port}/`)).json();
 
-// Stands in for a proxy that answers the health probe. closeAfterHealth frees the port so the plugin's own server can bind it; redirectTo stands in for a 302 answer.
+// Stands in for a proxy that answers the health probe. closeAfterHealth frees the port so the plugin's own server can bind it;
+// redirectTo stands in for a 302 answer; a function body is re-evaluated per request (lets a test flip the reported mode).
 async function fakeGuardServer(body, { closeAfterHealth = false, redirectTo = null } = {}) {
+  const hits = [];
   const server = http.createServer((req, res) => {
+    hits.push(req.url);
     if (closeAfterHealth) server.close();
     if (redirectTo) {
       res.writeHead(302, { location: redirectTo });
       return res.end();
     }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(body));
+    res.end(JSON.stringify(typeof body === 'function' ? body() : body));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   return {
     port: server.address().port,
+    hits,
     close: () => new Promise(resolve => server.listening ? server.close(resolve) : resolve()),
   };
 }
 
 test('plugin starts its own proxy and closes it on dispose', async () => {
   const ctx = fakeCtx();
-  await apply(ctx, { configPath: writeConfig('plugin-own.json', 18787) });
-  assert.equal((await health(18787)).ok, true);
+  const port = await freePort();
+  await apply(ctx, { configPath: writeConfig('plugin-own.json', port) });
+  assert.equal((await health(port)).ok, true);
   await ctx.dispose();
-  await assert.rejects(fetch('http://127.0.0.1:18787/'));
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`));
 });
 
 test('plugin reuses an externally started proxy and leaves it running', async (t) => {
@@ -83,17 +102,17 @@ test('plugin fails activation on a missing config', async () => {
 });
 
 test('does not reuse a foreign {ok:true} server and starts its own guard', async (t) => {
-  const foreign = await fakeGuardServer({ ok: true, mode: 'mask', vaultSize: 0 }, { closeAfterHealth: true });
+  const foreign = await fakeGuardServer({ ok: true, mode: 'mask' }, { closeAfterHealth: true });
   const ctx = fakeCtx();
   t.after(async () => { await ctx.dispose(); await foreign.close(); });
   await apply(ctx, { configPath: writeConfig('plugin-foreign.json', foreign.port) });
-  assert.ok(ctx.logs.some(l => l.level === 'warn' && String(l.args[0]).includes('without the llm-guard marker')));
+  assert.ok(ctx.logs.some(l => l.level === 'warn' && String(l.args[0]).includes('without')));
   assert.ok(!ctx.logs.some(l => String(l.args[0]).includes('reusing')));
   assert.equal((await health(foreign.port)).ok, true);
 });
 
 test('refuses to reuse a guard that is not in mask mode', async (t) => {
-  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: ownVersion, mode: 'audit', vaultSize: 0 });
+  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: ownVersion, mode: 'audit' });
   t.after(() => external.close());
   await assert.rejects(
     apply(fakeCtx(), { configPath: writeConfig('plugin-audit-mode.json', external.port) }),
@@ -103,7 +122,7 @@ test('refuses to reuse a guard that is not in mask mode', async (t) => {
 });
 
 test('reuses a guard with a different version and warns about the old build', async (t) => {
-  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: '0.9.0', mode: 'mask', vaultSize: 0 });
+  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: '0.9.0', mode: 'mask' });
   const ctx = fakeCtx();
   t.after(() => external.close());
   await apply(ctx, { configPath: writeConfig('plugin-old-version.json', external.port) });
@@ -113,7 +132,7 @@ test('reuses a guard with a different version and warns about the old build', as
 });
 
 test('reuses a matching llm-guard in mask mode', async (t) => {
-  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: ownVersion, mode: 'mask', vaultSize: 0 });
+  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: ownVersion, mode: 'mask' });
   const ctx = fakeCtx();
   t.after(() => external.close());
   await apply(ctx, { configPath: writeConfig('plugin-match.json', external.port) });
@@ -126,7 +145,8 @@ test('logs secret-file load warnings instead of failing open silently', async (t
   const missing = path.join(tmpDir, 'does-not-exist.env');
   const ctx = fakeCtx();
   t.after(() => ctx.dispose());
-  await apply(ctx, { configPath: writeConfig('plugin-warnings.json', 18788, { secretFiles: [missing] }) });
+  const port = await freePort();
+  await apply(ctx, { configPath: writeConfig('plugin-warnings.json', port, { secretFiles: [missing] }) });
   const warn = ctx.logs.find(l => l.level === 'warn' && String(l.args[0]).includes('secret file'));
   assert.ok(warn, 'expected a secret-file load warning');
   assert.equal(warn.args[1], missing);
@@ -134,11 +154,154 @@ test('logs secret-file load warnings instead of failing open silently', async (t
 });
 
 test('resolves a relative configPath against the package, not the cwd', async (t) => {
-  const file = writeConfig('plugin-relative.json', 18789);
+  const port = await freePort();
+  const file = writeConfig('plugin-relative.json', port);
   const cwd = process.cwd();
   const ctx = fakeCtx();
   t.after(async () => { process.chdir(cwd); await ctx.dispose(); });
   process.chdir(tmpDir);
   await apply(ctx, { configPath: path.relative(packageDir, file) });
-  assert.equal((await health(18789)).ok, true);
+  assert.equal((await health(port)).ok, true);
+});
+
+// Regression: two parallel runs used to collide on fixed stand ports; ports are now OS-assigned (P2-9).
+test('fails closed with EADDRINUSE when a foreign {ok:true} server owns the port', async (t) => {
+  const foreign = await fakeGuardServer({ ok: true, mode: 'mask' });
+  t.after(() => foreign.close());
+  await assert.rejects(
+    apply(fakeCtx(), { configPath: writeConfig('plugin-eaddrinuse.json', foreign.port) }),
+    /EADDRINUSE/,
+  );
+  assert.equal((await health(foreign.port)).ok, true);
+});
+
+// Regression P-4: redirect:'error' must keep the probe local and the plugin must still start its own guard.
+test('does not follow a health redirect and binds its own guard', async (t) => {
+  const target = await fakeGuardServer({ ok: true });
+  const redirect = await fakeGuardServer(null, { redirectTo: `http://127.0.0.1:${target.port}/`, closeAfterHealth: true });
+  const ctx = fakeCtx();
+  t.after(async () => { await ctx.dispose(); await target.close(); await redirect.close(); });
+  await apply(ctx, { configPath: writeConfig('plugin-redirect.json', redirect.port) });
+  assert.equal(target.hits.length, 0, 'redirect target must not receive the health fetch');
+  assert.equal((await health(redirect.port)).ok, true);
+});
+
+// Regression P2-1: cfg.mode and health.mode must agree in both directions, otherwise audit becomes mask or vice versa.
+test('reuses an audit-mode guard when the plugin config asks for audit', async (t) => {
+  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: ownVersion, mode: 'audit' });
+  const ctx = fakeCtx();
+  t.after(async () => { await ctx.dispose(); await external.close(); });
+  await apply(ctx, { configPath: writeConfig('plugin-audit-reuse.json', external.port, { mode: 'audit' }) });
+  assert.ok(ctx.logs.some(l => l.level === 'warn' && String(l.args[0]).includes('NOT masked')));
+  await ctx.dispose();
+  assert.equal((await health(external.port)).ok, true);
+});
+
+test('refuses to reuse a mask-mode guard when the plugin config asks for audit', async (t) => {
+  const external = await fakeGuardServer({ ok: true, guard: 'llm-guard', version: ownVersion, mode: 'mask' });
+  t.after(() => external.close());
+  await assert.rejects(
+    apply(fakeCtx(), { configPath: writeConfig('plugin-mask-vs-audit.json', external.port, { mode: 'audit' }) }),
+    /mode=mask/,
+  );
+});
+
+// Regression P2-2: a loaded file with skipped lines is not a "not loaded" file; the operator needs the counters.
+test('reports secret-file skip counters instead of failing the message', async (t) => {
+  const file = path.join(tmpDir, `${runId}-skips.env`);
+  fs.writeFileSync(file, 'SHORT1=x\nLONG1=dummy-value-12345 # note\n');
+  const ctx = fakeCtx();
+  t.after(() => ctx.dispose());
+  const port = await freePort();
+  await apply(ctx, { configPath: writeConfig('plugin-skips.json', port, { secretFiles: [file] }) });
+  const warn = ctx.logs.find(l => l.level === 'warn' && String(l.args[0]).includes('loaded with skipped values'));
+  assert.ok(warn, 'expected the skip counters warning');
+  assert.equal(warn.args[1], file);
+  assert.equal(warn.args[2], 1);
+  assert.equal(warn.args[3], 1);
+  assert.equal(warn.args[4], 0);
+  assert.match(String(warn.args[0]), /too-long/);
+  assert.ok(!ctx.logs.some(l => String(l.args[0]).includes('not loaded')));
+});
+
+// Regression P2-3: a single probe without retry made two simultaneous activations end in EADDRINUSE.
+test('two concurrent activations share one guard instead of one failing with EADDRINUSE', async () => {
+  const port = await freePort();
+  const configPath = writeConfig('plugin-concurrent.json', port);
+  const first = fakeCtx();
+  const second = fakeCtx();
+  await Promise.all([apply(first, { configPath }), apply(second, { configPath })]);
+  assert.equal((await health(port)).ok, true);
+  await first.dispose();
+  await second.dispose();
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`));
+});
+
+// Regression P2-4: the marker is a shape check, not authentication; an incomplete forgery is not a guard.
+test('does not reuse a server whose health marker is incomplete', async (t) => {
+  const imitator = await fakeGuardServer({ ok: true, guard: 'llm-guard', mode: 'mask' }, { closeAfterHealth: true });
+  const ctx = fakeCtx();
+  t.after(async () => { await ctx.dispose(); await imitator.close(); });
+  await apply(ctx, { configPath: writeConfig('plugin-marker.json', imitator.port) });
+  assert.ok(ctx.logs.some(l => l.level === 'warn' && String(l.args[0]).includes('without a valid llm-guard health marker')));
+  assert.ok(!ctx.logs.some(l => String(l.args[0]).includes('reusing')));
+});
+
+// Regression P2-6: JSON.parse errors quote the first input bytes, which can be a secret fragment of a mistyped configPath.
+test('does not leak config file contents into a JSON parse error', async () => {
+  const file = path.join(tmpDir, `${runId}-bad.json`);
+  fs.writeFileSync(file, 'TOPSECRET_TOKEN_9f3a = not json');
+  await assert.rejects(apply(fakeCtx(), { configPath: file }), err => {
+    assert.match(err.message, /invalid JSON/);
+    assert.ok(!err.message.includes('TOPSECRET'), 'error must not quote the file');
+    return true;
+  });
+});
+
+// Regression P2-8: a throwing log exporter used to leave a listening server that no lifecycle owned.
+test('closes the listener when logging throws right after start (no phantom guard)', async () => {
+  const port = await freePort();
+  const ctx = fakeCtx([], { throwOn: 'info' });
+  await assert.rejects(apply(ctx, { configPath: writeConfig('plugin-phantom.json', port) }), /exporter boom/);
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`));
+});
+
+// Regression P2-10: row config may be null and unknown row keys are ignored silently without the helper.
+test('treats a null row config as empty and warns about ignored keys', () => {
+  assert.deepEqual(rowConfig(null, { warn() {} }), {});
+  const warns = [];
+  const row = rowConfig({ configPath: '/tmp/x.json', mode: 'audit' }, { warn: (...args) => warns.push(args) });
+  assert.deepEqual(row, { configPath: '/tmp/x.json', mode: 'audit' });
+  assert.equal(warns.length, 1);
+  assert.match(String(warns[0][0]), /is ignored/);
+});
+
+test('warns about ignored row-config keys and still uses configPath', async (t) => {
+  const port = await freePort();
+  const ctx = fakeCtx();
+  t.after(() => ctx.dispose());
+  await apply(ctx, { configPath: writeConfig('plugin-row.json', port), port: 1 });
+  assert.ok(ctx.logs.some(l => l.level === 'warn' && String(l.args[0]).includes('is ignored')));
+  assert.equal((await health(port)).ok, true);
+});
+
+// Regression P2-14: port 0 is unreachable for the baseURL override, so the plugin refuses it.
+test('rejects port 0 because the baseURL override cannot reach an ephemeral port', async () => {
+  await assert.rejects(apply(fakeCtx(), { configPath: writeConfig('plugin-port0.json', 0) }), /port 0/);
+});
+
+// Regression P2-15: a reused guard is checked only at activation; the watchdog must notice death/mode change and warn once.
+test('watchdog warns once when a reused guard changes mode and stops on dispose', async (t) => {
+  let mode = 'mask';
+  const external = await fakeGuardServer(() => ({ ok: true, guard: 'llm-guard', version: ownVersion, mode }));
+  const warns = [];
+  const stop = startHealthWatchdog(external.port, { mode: 'mask', logger: { warn: (...args) => warns.push(args) }, intervalMs: 15 });
+  t.after(async () => { stop(); await external.close(); });
+  mode = 'audit';
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(warns.length, 1);
+  stop();
+  mode = 'mask';
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(warns.length, 1);
 });

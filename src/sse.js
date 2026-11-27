@@ -1,15 +1,66 @@
-import { PLACEHOLDER_RE, MAX_PLACEHOLDER_LEN } from './vault.js';
+import { PLACEHOLDER_RE, PLACEHOLDER_PREFIX_RE, MAX_PLACEHOLDER_LEN } from './vault.js';
 import { restoreText } from './detect.js';
-import { mapLeaves } from './mask.js';
 
 // a stream without terminators must not grow unbounded; 16 MiB is above realistic single events, and over limit the buffered line/event is dropped and SSE_LIMIT is thrown so the server closes gracefully (S-7).
 const MAX_EVENT_BYTES = 16 * 1024 * 1024;
 
+// a stuck or non-conforming upstream can open one channel per choice/tool_call; the cap keeps per-stream memory bounded (SSE2-5).
+const MAX_CHANNELS = 4096;
+
 // Suffixes that may still grow into a [[GUARD_...]] placeholder (partial header, type, hex or closing brackets).
-const PLACEHOLDER_PREFIX_RE = /^\[\[GUARD_[A-Z_]*_?[0-9a-f]{0,16}\]{0,2}$/;
 const mayBePlaceholder = cand =>
   cand.length <= MAX_PLACEHOLDER_LEN &&
   ('[[GUARD_'.startsWith(cand) || PLACEHOLDER_PREFIX_RE.test(cand));
+
+// JSON.parse keeps __proto__ as an own key; a plain assignment would mutate the prototype and drop the field (R2-CORE-11).
+function defineOwn(o, key, value) {
+  if (key === '__proto__') Object.defineProperty(o, key, { value, enumerable: true, writable: true, configurable: true });
+  else o[key] = value;
+}
+// A binary/opaque exception is valid only in its real binary context, mirroring mask.js: everything else
+// (tool_use.input.* at any depth included) is text and must be restored generically (R3-REV-02/08, contract §4).
+const OPAQUE_BLOCK_TYPES = new Set(['input_audio', 'redacted_thinking']);
+const OPAQUE_SOURCE_TYPES = new Set(['base64', 'image']);
+// signature is a provider blob inside a thinking block and in its streaming form (signature_delta).
+const OPAQUE_SIGNATURE_TYPES = new Set(['thinking', 'redacted_thinking', 'signature_delta']);
+function isOpaqueLeaf(container, parentKey, key, value) {
+  const type = container && container.type;
+  if (key === 'data') {
+    if (OPAQUE_BLOCK_TYPES.has(type)) return true;
+    // a source block is binary only for its base64/image forms; plain-text source data is restored
+    if (parentKey === 'source') return OPAQUE_SOURCE_TYPES.has(type);
+    // {type:'input_audio', input_audio:{data}} has no type on the inner object
+    return parentKey === 'input_audio';
+  }
+  if (key === 'file_data') return parentKey === 'file' || type === 'file';
+  if (key === 'signature') return OPAQUE_SIGNATURE_TYPES.has(type);
+  // data:-URLs are opaque only where the protocol puts an image/data payload
+  if (key === 'url' && typeof value === 'string' && value.startsWith('data:')) return parentKey === 'image_url' || parentKey === 'source';
+  return false;
+}
+// unknown string leaves are still data and must be restored, except opaque ones (contract §5, RT2-03).
+function mapStrings(node, fn, parentKey) {
+  if (typeof node === 'string') return fn(node);
+  if (Array.isArray(node)) return node.map(n => mapStrings(n, fn, parentKey));
+  if (node && typeof node === 'object') {
+    const o = {};
+    for (const [k, v] of Object.entries(node)) defineOwn(o, k, isOpaqueLeaf(node, parentKey, k, v) ? v : mapStrings(v, fn, k));
+    return o;
+  }
+  return node;
+}
+// A tail that is only the beginning of a placeholder is protocol debris, not content: flushing half a [[GUARD_ token must not reach the client (SSE2-3).
+function partialPlaceholderStart(s) {
+  const dd = s.lastIndexOf('[[');
+  if (dd === -1) return -1;
+  const cand = s.slice(dd);
+  // a bare '['/'[[' is indistinguishable from real content; only the GUARD prefix alphabet is protocol debris (SSE2-3).
+  if (cand.length < 3 || !cand.startsWith('[[G')) return -1;
+  return mayBePlaceholder(cand) ? dd : -1;
+}
+function isJsonDocument(s) {
+  try { JSON.parse(s); return true; } catch { return false; }
+}
 
 export class SseRewriter {
   constructor(vault, protocol) {
@@ -21,10 +72,13 @@ export class SseRewriter {
     this.channels = new Map();
     this.eventBytes = 0;
     this.broken = false;
+    this.done = false; // a terminal frame was seen; the server stops reading the upstream (SSE2-9)
   }
 
   feed(chunk) {
-    if (this.broken) return [];
+    if (this.broken || this.done) return [];
+    // the server's TextDecoder strips a BOM; direct callers may not, and a leading BOM would become part of the first field name (SSE2-12).
+    if (this.lineBuf === '' && chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
     this.lineBuf += chunk;
     const out = [];
     let i = 0;
@@ -35,6 +89,8 @@ export class SseRewriter {
         this.lineBuf = this.lineBuf.slice(i + 1);
         i = 0;
         this.consumeLine(line, out);
+        // a terminal frame ends the logical response: the rest of this chunk is not relayed (R3-REV-05)
+        if (this.done) { this.lineBuf = ''; return out; }
         continue;
       }
       if (ch === '\r') {
@@ -44,6 +100,7 @@ export class SseRewriter {
         this.lineBuf = this.lineBuf.slice(i + skip);
         i = 0;
         this.consumeLine(line, out);
+        if (this.done) { this.lineBuf = ''; return out; }
         continue;
       }
       i++;
@@ -76,31 +133,45 @@ export class SseRewriter {
   }
 
   frame(prefix, data) {
-    const dataLines = data.split('\n').map(l => 'data: ' + l).join('\n');
-    return (prefix.length ? prefix.join('\n') + '\n' : '') + dataLines + '\n\n';
+    // split on every SSE line terminator: a CR inside a restored raw value must not start a field-less line or a blank-line event boundary (SSE2-6).
+    const dataLines = data.split(/\r\n|\r|\n/).map(l => 'data: ' + l).join('\n');
+    // event:/id:/comment prefix lines can carry placeholders too, so they are restored rather than relayed verbatim (SSE2-1).
+    const head = prefix.map(l => this.restoreLine(l)).join('\n');
+    return (prefix.length ? head + '\n' : '') + dataLines + '\n\n';
   }
 
-  // a broken/truncated frame still must not leak placeholders; JSON-looking payloads get JSON-escaped secrets (B-9/S-2)
+  restoreLine(line) {
+    // a data-less body line can be a whole JSON document (gateway JSON served as text/event-stream); escape only then (SSE2-1/SSE2-6).
+    const restored = restoreText(line, this.vault, { jsonEscape: isJsonDocument(line) });
+    if (!/[\r\n]/.test(restored)) return restored;
+    // a restored secret can itself contain CR/LF (a PEM key, for example); inside a prefix line that would inject
+    // new SSE lines and even an event boundary. Keep comments comments and flatten field values to one line.
+    const parts = restored.split(/\r\n|\r|\n/);
+    if (line.startsWith(':')) return parts.map((p, i) => (p.startsWith(':') ? p : ': ' + p)).join('\n');
+    return parts.join(' ');
+  }
+
+  // a broken/truncated frame still must not leak placeholders; only payloads that are valid JSON documents get JSON-escaped secrets (B-9/S-2, SSE2-6)
   restoreRaw(data) {
-    const trimmed = data.trim();
-    const looksJson = trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"');
-    return restoreText(data, this.vault, { jsonEscape: looksJson });
+    return restoreText(data, this.vault, { jsonEscape: isJsonDocument(data) });
   }
 
-  limitExceeded() {
+  // a data-less event is raw gateway text/NDJSON/comment traffic; restore it instead of relaying the placeholder alphabet (SSE2-1)
+  restoreRawBlock(prefix) {
+    const raw = prefix.join('\n');
+    if (isJsonDocument(raw)) return this.restoreRaw(raw);
+    return prefix.map(l => this.restoreLine(l)).join('\n');
+  }
+
+  limitExceeded(message = 'SSE line/event exceeds limit') {
     this.lineBuf = '';
     this.dataLines = [];
     this.prefixLines = [];
     this.channels.clear();
     this.broken = true;
-    const e = new Error('SSE line/event exceeds limit');
+    const e = new Error(message);
     e.code = 'SSE_LIMIT';
     throw e;
-  }
-
-  restoreErr(ev) {
-    if (ev && ev.error && typeof ev.error.message === 'string') return { ...ev, error: { ...ev.error, message: restoreText(ev.error.message, this.vault) } };
-    return ev;
   }
 
   flushEvent(out) {
@@ -111,8 +182,8 @@ export class SseRewriter {
     this.eventBytes = 0;
     if (!data && !prefix.length) return;
     // a comment-only keep-alive must not turn into an empty data:-event (S-6)
-    if (!data) { out.push(prefix.join('\n') + '\n\n'); return; }
-    if (data === '[DONE]') { this.flushChannels(out); out.push(this.frame(prefix, '[DONE]')); return; }
+    if (!data) { out.push(this.restoreRawBlock(prefix) + '\n\n'); return; }
+    if (data.trim() === '[DONE]') { this.done = true; this.flushChannels(out); out.push(this.frame(prefix, '[DONE]')); return; }
     let ev;
     try { ev = JSON.parse(data); } catch { out.push(this.frame(prefix, this.restoreRaw(data))); return; }
     if (!ev || typeof ev !== 'object') { out.push(this.frame(prefix, this.restoreRaw(data))); return; }
@@ -122,7 +193,11 @@ export class SseRewriter {
 
   pushChannel(key, text, escape, build) {
     let ch = this.channels.get(key);
-    if (!ch) { ch = { buf: '', escape, build }; this.channels.set(key, ch); }
+    if (!ch) {
+      if (this.channels.size >= MAX_CHANNELS) this.limitExceeded('SSE stream channel limit exceeded');
+      ch = { buf: '', escape, build };
+      this.channels.set(key, ch);
+    }
     ch.buf += text;
     let emitted = '';
     for (;;) {
@@ -146,30 +221,42 @@ export class SseRewriter {
   flushChannels(out, keyPrefix) {
     for (const [key, ch] of [...this.channels]) {
       if (keyPrefix && !key.startsWith(keyPrefix)) continue;
-      if (ch.buf) { out.push(ch.build(restoreText(ch.buf, this.vault, { jsonEscape: ch.escape }))); ch.buf = ''; }
+      if (ch.buf) {
+        // a truncated stream can leave half a placeholder in holdback; drop that tail instead of leaking it (SSE2-3)
+        const cut = partialPlaceholderStart(ch.buf);
+        const body = cut === -1 ? ch.buf : ch.buf.slice(0, cut);
+        if (body) out.push(ch.build(restoreText(body, this.vault, { jsonEscape: ch.escape })));
+        ch.buf = '';
+      }
       if (keyPrefix) this.channels.delete(key);
     }
     if (!keyPrefix) this.channels.clear();
   }
 
   openaiEvent(ev, prefix) {
-    if (!Array.isArray(ev.choices) || !ev.choices.length) return [this.frame(prefix, JSON.stringify(this.restoreErr(ev)))];
+    // strings outside choices are data too: model, system_fingerprint, gateway metadata, error.message/param (SSE2-2/RT2-03)
+    const base = mapStrings(ev, s => restoreText(s, this.vault));
+    this.currentEv = base;
+    if (!Array.isArray(ev.choices) || !ev.choices.length) return [this.frame(prefix, JSON.stringify(base))];
     const mainChoices = [];
     const finishCis = [];
     // usage must survive in exactly one frame per event: the last one, not in every spread of ev
     let stripUsage = false;
-    const ser = choices => JSON.stringify({ ...ev, choices, ...(stripUsage ? { usage: undefined } : {}) });
-    for (const choice of ev.choices) {
+    const ser = choices => JSON.stringify({ ...base, choices, ...(stripUsage ? { usage: undefined } : {}) });
+    for (const [pos, choice] of ev.choices.entries()) {
       if (!choice || typeof choice !== 'object') continue;
-      const ci = choice.index ?? 0;
+      // gateways may omit index; position keeps streams apart instead of colliding on 0 (SSE2-4)
+      const ci = Number.isInteger(choice.index) ? choice.index : pos;
+      // choice-level fields outside delta (logprobs, ...) were already restored into base; spreading the original
+      // choice would drop that restoration (SSE2-2 residual). Channels are still fed from the original delta.
+      const restoredChoice = base.choices[pos] && typeof base.choices[pos] === 'object' ? base.choices[pos] : choice;
       // gateways send the final chunk without delta; its finish_reason must still reach the client
-      if (!choice.delta && choice.finish_reason == null) { mainChoices.push(choice); continue; }
+      if (!choice.delta && choice.finish_reason == null) { mainChoices.push({ ...restoredChoice, index: ci }); continue; }
       const d = choice.delta || {};
       const nd = {};
       let any = false;
-      const emit = delta => this.frame(prefix, ser([{ index: ci, delta, finish_reason: null }]));
-      // flush frames keep a valid OpenAI chunk (choices/...hatap) but drop usage so it is emitted once (S-1)
-      const flushEmit = delta => this.frame(prefix, JSON.stringify({ ...ev, choices: [{ index: ci, delta, finish_reason: null }], usage: undefined }));
+      // flush frames keep a valid OpenAI chunk (choices/index/delta) but drop usage so it is emitted once (S-1); metadata comes from the current event, not the one that opened the channel (SSE2-7)
+      const flushEmit = delta => this.frame(prefix, JSON.stringify({ ...this.currentEv, choices: [{ index: ci, delta, finish_reason: null }], usage: undefined }));
       for (const field of ['content', 'reasoning_content', 'refusal']) {
         if (typeof d[field] === 'string') {
           const t = this.pushChannel(`c${ci}:${field}`, d[field], false, text => flushEmit({ [field]: text }));
@@ -178,19 +265,21 @@ export class SseRewriter {
       }
       if (Array.isArray(d.tool_calls)) {
         const tcs = [];
-        for (const tc of d.tool_calls) {
+        for (const [tpos, tc] of d.tool_calls.entries()) {
           if (!tc || typeof tc !== 'object') { tcs.push(tc); continue; }
-          const ti = tc.index ?? 0;
+          // index is the client's reassembly key; fall back to id/position so distinct calls never share a channel (SSE2-4)
+          const ti = Number.isInteger(tc.index) ? tc.index : (typeof tc.id === 'string' ? tc.id : `p${tpos}`);
+          const tiOut = Number.isInteger(tc.index) ? tc.index : tpos;
           const id = typeof tc.id === 'string' ? restoreText(tc.id, this.vault) : tc.id;
           const name = typeof tc.function?.name === 'string' ? restoreText(tc.function.name, this.vault) : tc.function?.name;
           if (typeof tc.function?.arguments === 'string') {
-            const t = this.pushChannel(`c${ci}:args${ti}`, tc.function.arguments, true, text => flushEmit({ tool_calls: [{ index: ti, function: { arguments: text } }] }));
-            if (t || id !== undefined || name !== undefined) tcs.push({ ...tc, id, function: { ...tc.function, name, arguments: t ?? '' } });
+            const t = this.pushChannel(`c${ci}:args${ti}`, tc.function.arguments, true, text => flushEmit({ tool_calls: [{ index: tiOut, function: { arguments: text } }] }));
+            if (t || id !== undefined || name !== undefined) tcs.push({ ...tc, index: tiOut, id, function: { ...tc.function, name, arguments: t ?? '' } });
           } else if (id !== tc.id || name !== tc.function?.name) {
-            const copy = { ...tc, id };
+            const copy = { ...tc, index: tiOut, id };
             if (tc.function !== undefined) copy.function = { ...tc.function, name };
             tcs.push(copy);
-          } else tcs.push(tc);
+          } else tcs.push({ ...tc, index: tiOut });
         }
         if (tcs.length) { nd.tool_calls = tcs; any = true; }
       }
@@ -205,23 +294,23 @@ export class SseRewriter {
       for (const [k, v] of Object.entries(d)) {
         if (k === 'tool_calls' || k === 'function_call') continue;
         if (['content', 'reasoning_content', 'refusal'].includes(k)) {
-          if (v !== null && typeof v === 'object') { nd[k] = mapLeaves(v, s => restoreText(s, this.vault)); any = true; }
+          if (v !== null && typeof v === 'object') { nd[k] = mapStrings(v, s => restoreText(s, this.vault), k); any = true; }
           continue;
         }
-        nd[k] = v; any = true;
+        // unknown/extra delta fields are text too: restore generically, leaving binary leaves alone (RT2-03, contract §4/§5)
+        nd[k] = mapStrings(v, s => restoreText(s, this.vault), k);
+        any = true;
       }
-      if (any || choice.finish_reason != null) mainChoices.push({ ...choice, delta: nd });
-      if (choice.finish_reason != null) finishCis.push(ci);
+      if (any || choice.finish_reason != null) mainChoices.push({ ...restoredChoice, index: ci, delta: nd });
+      if (choice.finish_reason != null) finishCis.push({ ci, reason: choice.finish_reason });
     }
     const frames = [];
     if (finishCis.length) stripUsage = true;
     if (mainChoices.length) frames.push(this.frame(prefix, ser(mainChoices.map(c => ({ ...c, finish_reason: null })))));
-    for (const [n, ci] of finishCis.entries()) {
-      this.flushChannels(frames, `c${ci}:`);
+    for (const [n, f] of finishCis.entries()) {
+      this.flushChannels(frames, `c${f.ci}:`);
       if (n === finishCis.length - 1) stripUsage = false;
-      const orig = ev.choices.find(c => c && (c.index ?? 0) === ci);
-      const fin = ser([{ index: ci, delta: {}, finish_reason: orig?.finish_reason ?? null }]);
-      frames.push(this.frame(prefix, fin));
+      frames.push(this.frame(prefix, ser([{ index: f.ci, delta: {}, finish_reason: f.reason }])));
     }
     // a held-back-only event still must report its usage exactly once, and without stale id/model (S-1)
     if (!finishCis.length && !mainChoices.length && ev.usage != null) frames.push(this.frame(prefix, ser([])));
@@ -238,7 +327,7 @@ export class SseRewriter {
         const t = this.pushChannel(`b${i}:${field}`, d[field], escape, text => this.frame(prefix, JSON.stringify({ ...ev, delta: { type: d.type, [field]: text } })));
         return t ? [this.frame(prefix, JSON.stringify({ ...ev, delta: { type: d.type, [field]: t } }))] : [];
       }
-      return [this.frame(prefix, JSON.stringify(mapLeaves(ev, s => restoreText(s, this.vault))))];
+      return [this.frame(prefix, JSON.stringify(mapStrings(ev, s => restoreText(s, this.vault))))];
     }
     if (ev.type === 'content_block_stop') {
       const frames = [];
@@ -247,11 +336,12 @@ export class SseRewriter {
       return frames;
     }
     if (ev.type === 'message_stop') {
+      this.done = true;
       const frames = [];
       this.flushChannels(frames);
       frames.push(this.frame(prefix, JSON.stringify(ev)));
       return frames;
     }
-    return [this.frame(prefix, JSON.stringify(mapLeaves(ev, s => restoreText(s, this.vault))))];
+    return [this.frame(prefix, JSON.stringify(mapStrings(ev, s => restoreText(s, this.vault))))];
   }
 }

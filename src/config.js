@@ -7,6 +7,19 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const projectRoot = path.resolve(here, '..');
 
 const BLOCK_TYPES = new Set([ ...RULES.map(r => r.type), 'PRIVATE_KEY', 'ENTROPY', 'SECRET' ]);
+
+// Defence in depth: a typo must not switch body/concurrency limits off (R2-SRV-07).
+const MAX_BODY_BYTES = 256 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 512 * 1024 * 1024;
+const MAX_CONCURRENT_REQUESTS = 4096;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const warnedInsecure = new Set();
+
+// Loopback is the only place plain http is acceptable; Host/Origin checks use the same set.
+// A trailing-dot FQDN is the same name ('localhost.' resolves like 'localhost'), and clients may send it.
+export function isLoopbackHostname(hostname) {
+  return LOOPBACK_HOSTS.has(hostname.endsWith('.') ? hostname.slice(0, -1) : hostname);
+}
 const KNOWN_KEYS = new Set(['port', 'mode', 'secretFiles', 'allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'auditFile', 'upstreams']);
 
 function requireString(v, msg) {
@@ -26,6 +39,14 @@ function requireUrl(v, msg) {
   let u;
   try { u = new URL(v); } catch { throw new Error('config: ' + msg + ' must be a valid URL'); }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('config: ' + msg + ' must be http/https URL');
+  // fetch() refuses URL credentials, and a query token would be replayed on every request (and could reach audit)
+  if (u.username || u.password) throw new Error('config: ' + msg + ' must not contain userinfo');
+  if (u.search) throw new Error('config: ' + msg + ' must not contain a query string');
+  // Plain http to a remote host leaks API keys and prompts; loopback stays valid for tests and local gateways.
+  if (u.protocol === 'http:' && !isLoopbackHostname(u.hostname) && !warnedInsecure.has(u.origin)) {
+    warnedInsecure.add(u.origin);
+    process.emitWarning('config: ' + msg + ' uses plain http to non-loopback host ' + u.hostname + '; API keys and content cross the network unencrypted', 'GuardConfigWarning');
+  }
 }
 
 export function normalizeConfig(cfg) {
@@ -54,6 +75,9 @@ export function normalizeConfig(cfg) {
   requirePositiveInt(c.upstreamTimeoutMs, 'upstreamTimeoutMs must be a positive integer');
   requirePositiveInt(c.bodyTimeoutMs, 'bodyTimeoutMs must be a positive integer');
   requirePositiveInt(c.maxConcurrentRequests, 'maxConcurrentRequests must be a positive integer');
+  if (c.maxBodyBytes > MAX_BODY_BYTES) throw new Error('config: maxBodyBytes must be <= ' + MAX_BODY_BYTES);
+  if (c.maxResponseBytes > MAX_RESPONSE_BYTES) throw new Error('config: maxResponseBytes must be <= ' + MAX_RESPONSE_BYTES);
+  if (c.maxConcurrentRequests > MAX_CONCURRENT_REQUESTS) throw new Error('config: maxConcurrentRequests must be <= ' + MAX_CONCURRENT_REQUESTS);
   requireBool(c.enableEntropy, 'enableEntropy must be a boolean');
   requireString(c.auditFile, 'auditFile must be a non-empty string');
   if (!Array.isArray(c.allowlist)) throw new Error('config: allowlist must be an array');

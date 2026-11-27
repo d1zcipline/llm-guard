@@ -1,6 +1,6 @@
 {
   "name": "llm-guard",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -13,9 +13,12 @@
     "cordis.patch.yml",
     "src",
     "docs",
+    "commands",
     "locale",
     "icon.svg",
     "config.example.json",
+    "Makefile",
+    "AGENTS.md",
     "README.md",
     "CHANGELOG.md"
   ],

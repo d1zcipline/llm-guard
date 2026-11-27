@@ -1,14 +1,104 @@
-import { maskText, restoreText } from './detect.js';
+import { findSpans, maskText, restoreText } from './detect.js';
+import { MIN_GLOBAL_SECRET_LEN } from './vault.js';
+
+// A JSON key is a protocol identifier the provider must echo back (schema property names, tool_use.input
+// parameter names), so only secret-shaped detections may rename it: EMAIL/PHONE/CARD/ENTROPY are
+// guesses over free text and would silently rename fields (contract #5).
+const WEAK_KEY_TYPES = new Set(['EMAIL', 'PHONE', 'CARD', 'ENTROPY']);
+
+// JSON.parse keeps __proto__ as an own key; a plain assignment would mutate the prototype and drop the field (R2-CORE-11).
+function defineOwn(o, key, value) {
+  // only __proto__ needs a descriptor: plain assignment would set the prototype instead of an own key
+  if (key === '__proto__') Object.defineProperty(o, key, { value, enumerable: true, writable: true, configurable: true });
+  else o[key] = value;
+}
 
 export function mapLeaves(node, fn, keys = false) {
   if (typeof node === 'string') return fn(node);
   if (Array.isArray(node)) return node.map(n => mapLeaves(n, fn, keys));
   if (node && typeof node === 'object') {
     const o = {};
-    for (const [k, v] of Object.entries(node)) o[keys ? fn(k) : k] = mapLeaves(v, fn, keys);
+    for (const [k, v] of Object.entries(node)) defineOwn(o, keys ? fn(k) : k, mapLeaves(v, fn, keys));
     return o;
   }
   return node;
+}
+
+// Binary payloads are opaque only in their real protocol context (contract #4, R3-REV-02): a leaf merely
+// named data/signature is ordinary tool data and must be masked (tool_use.input.* on any depth).
+const BINARY_SOURCE_TYPES = new Set(['base64', 'image']);
+const BINARY_PART_TYPES = new Set(['input_audio', 'redacted_thinking']);
+const SIGNATURE_BLOCK_TYPES = new Set(['thinking', 'redacted_thinking']);
+function opaqueLeaf(path, value, parent) {
+  const last = path[path.length - 1];
+  const prev = path[path.length - 2];
+  const parentType = parent && parent.type;
+  if (last === 'data') {
+    if (BINARY_PART_TYPES.has(parentType)) return true; // flat {type:'input_audio'|'redacted_thinking', data}
+    if (prev === 'input_audio') return true; // {type:'input_audio', input_audio:{data}}
+    return prev === 'source' && BINARY_SOURCE_TYPES.has(parentType); // plain-text source data is masked
+  }
+  if (last === 'file_data') return prev === 'file' || parentType === 'file';
+  if (last === 'signature') return SIGNATURE_BLOCK_TYPES.has(parentType);
+  return typeof value === 'string' && value.startsWith('data:') && last === 'url' && (prev === 'image_url' || prev === 'source');
+}
+
+// Protocol enum values are provider-validated identifiers, not data: a vault poisoned by ordinary traffic
+// (password=assistant) must never rewrite them into placeholders and break later requests (R3-REV-01).
+const PROTOCOL_VALUE_KEYS = new Set(['role', 'type', 'object', 'finish_reason', 'status', 'modality', 'modalities', 'reasoning_effort', 'truncation', 'tool_choice', 'encoding_format', 'detail']);
+// enum-valued fields where an existing C-8 regression test pins canary masking: only real enum tokens are skipped,
+// an invalid/canary value is still masked (it could never make a valid request anyway).
+const PROTOCOL_ENUMS = new Map([
+  ['service_tier', new Set(['auto', 'default', 'flex', 'priority', 'scale'])],
+  ['voice', new Set(['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse'])],
+]);
+const protocolValue = (k, v) => {
+  const enums = PROTOCOL_ENUMS.get(k);
+  if (enums) return typeof v === 'string' && enums.has(v);
+  return PROTOCOL_VALUE_KEYS.has(k) && (typeof v === 'string' || (Array.isArray(v) && v.every(x => typeof x === 'string')));
+};
+
+// Fixed tool/schema keywords name protocol slots; maskKey must not rename them or the provider rejects the schema.
+const STRUCTURAL_KEYS = new Set([
+  'type', 'properties', 'required', 'items', 'enum', 'const', 'format', 'additionalProperties', 'anyOf', 'oneOf', 'allOf', 'not',
+  '$ref', '$defs', 'definitions', 'description', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly',
+  'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'minLength', 'maxLength', 'pattern', 'minItems', 'maxItems',
+  'uniqueItems', 'multipleOf', 'minProperties', 'maxProperties', 'patternProperties', 'propertyNames', 'contains',
+  'function', 'name', 'strict', 'parameters', 'input_schema', 'json_schema', 'schema', 'object', 'tools', 'functions',
+  'response_format', 'output_format', 'tool_choice', 'mcp_servers', 'metadata', 'role', 'content', 'id', 'index',
+]);
+
+// Generic leaf walker for unknown/extension fields: mapLeaves stays value-only and key-configurable for stream code.
+// `skip` keeps a node already handled explicitly out of the generic pass (double restore corrupts values that
+// themselves contain a live placeholder literal).
+function mapLeavesGuarded(node, fn, keyFn = null, path = [], parent = null, skip = null) {
+  if (typeof node === 'string') return opaqueLeaf(path, node, parent) ? node : fn(node);
+  if (Array.isArray(node)) return node.map(n => mapLeavesGuarded(n, fn, keyFn, path, node, skip));
+  if (node && typeof node === 'object') {
+    const o = {};
+    for (const [k, v] of Object.entries(node)) {
+      const key = keyFn ? keyFn(k) : k;
+      defineOwn(o, key, skip && skip(k, v, node) ? v : mapLeavesGuarded(v, fn, keyFn, [...path, k], node, skip));
+    }
+    return o;
+  }
+  return node;
+}
+
+// maskText would also rename keys on weak guesses, so key masking is limited to secret-shaped detections (contract #5).
+function maskKey(key, vault, cfg, det) {
+  if (STRUCTURAL_KEYS.has(key)) return key;
+  const spans = findSpans(key, vault, cfg).filter(s => !WEAK_KEY_TYPES.has(s.type));
+  let out = '', last = 0;
+  for (const s of spans) {
+    const ph = vault.register(s.value, s.type, s.value.length < MIN_GLOBAL_SECRET_LEN);
+    // fail-closed like applySpans in detect.js: a lost registration must not leak the key (R3-REV-12/INFO-17)
+    if (!ph) throw new Error('secret placeholder registration failed');
+    out += key.slice(last, s.start) + ph;
+    last = s.end;
+    det?.push({ type: s.type, id: ph });
+  }
+  return last === 0 ? key : out + key.slice(last);
 }
 
 // replacing string literal contents keeps numbers, key order and duplicate keys byte-identical; parse/stringify would round 19-digit ids and turn 1e400 into null
@@ -38,31 +128,20 @@ function restoreArgs(raw, vault) {
   catch { return restoreText(raw, vault); }
 }
 const maskStr = (s, vault, cfg, det) => typeof s === 'string' ? maskText(s, vault, cfg, det) : s;
-const restStr = (s, vault) => typeof s === 'string' ? restoreText(s, vault) : s;
+
+// Fields with a dedicated handler are skipped by the generic walk over message siblings.
+const OPENAI_MSG_FIELDS = new Set(['content', 'reasoning_content', 'refusal', 'name', 'function_call', 'tool_calls', 'tool_call_id']);
 
 export function maskOpenAIRequest(body, vault, cfg, det) {
   const b = structuredClone(body);
-  for (const msg of b.messages || []) {
-    if (typeof msg.content === 'string') msg.content = maskText(msg.content, vault, cfg, det);
-    else if (Array.isArray(msg.content)) {
-      for (let i = 0; i < msg.content.length; i++) {
-        const part = msg.content[i];
-        if (part && typeof part === 'object' && !Array.isArray(part)) {
-          if (part.type === 'text' && typeof part.text === 'string') { part.text = maskText(part.text, vault, cfg, det); continue; }
-          if (part.type === 'image_url') {
-            // an https image_url can carry a token in its query; data: URLs are binary payloads that masking would corrupt
-            const url = part.image_url?.url;
-            if (typeof url === 'string' && !url.startsWith('data:')) part.image_url = { ...part.image_url, url: maskText(url, vault, cfg, det) };
-            continue;
-          }
-          // input_audio data is base64 binary; masking it would corrupt the payload without hiding a secret
-          if (part.type === 'input_audio') continue;
-        }
-        msg.content[i] = mapLeaves(part, s => maskText(s, vault, cfg, det));
-      }
-    } else if (msg.content && typeof msg.content === 'object') {
-      msg.content = mapLeaves(msg.content, s => maskText(s, vault, cfg, det));
-    }
+  const mask = s => maskText(s, vault, cfg, det);
+  for (const msg of Array.isArray(b.messages) ? b.messages : []) {
+    // client junk (null/5/'x') is server.js's 400 to reject; masking must stay total instead of throwing (R2-CORE-10)
+    if (!msg || typeof msg !== 'object') continue;
+    const c = msg.content;
+    if (typeof c === 'string') msg.content = mask(c);
+    else if (Array.isArray(c)) msg.content = c.map(part => mapLeavesGuarded(part, mask, null, [], null, protocolValue));
+    else if (c && typeof c === 'object') msg.content = mapLeavesGuarded(c, mask, null, [], null, protocolValue);
     msg.reasoning_content = maskStr(msg.reasoning_content, vault, cfg, det);
     msg.refusal = maskStr(msg.refusal, vault, cfg, det);
     msg.name = maskStr(msg.name, vault, cfg, det);
@@ -74,89 +153,84 @@ export function maskOpenAIRequest(body, vault, cfg, det) {
       if (typeof tc.function?.name === 'string') tc.function.name = maskText(tc.function.name, vault, cfg, det);
     }
     if (typeof msg.tool_call_id === 'string') msg.tool_call_id = maskText(msg.tool_call_id, vault, cfg, det);
+    // unknown message-level fields (annotations, extensions) are masked generically; binary payloads are skipped by the walker
+    for (const [k, v] of Object.entries(msg)) if (!OPENAI_MSG_FIELDS.has(k)) defineOwn(msg, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, null, [], null, protocolValue));
   }
-  for (const k of ['tools', 'functions', 'metadata', 'response_format', 'tool_choice', 'model', 'stop', 'audio', 'prediction', 'service_tier']) {
-    if (b[k] !== undefined) b[k] = mapLeaves(b[k], s => maskText(s, vault, cfg, det), k === 'metadata');
+  for (const [k, v] of Object.entries(b)) {
+    if (k === 'messages') continue;
+    if (k === 'metadata') { defineOwn(b, k, mapLeaves(v, mask, true)); continue; }
+    // schema subtrees may carry secrets as property names; everywhere else keys stay untouched (R2-CORE-09)
+    const keyFn = k === 'tools' || k === 'functions' || k === 'response_format' ? k2 => maskKey(k2, vault, cfg, det) : null;
+    defineOwn(b, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, keyFn, [], null, protocolValue));
   }
-  if (typeof b.user === 'string') b.user = maskText(b.user, vault, cfg, det);
   return b;
 }
 
 export function maskAnthropicRequest(body, vault, cfg, det) {
   const b = structuredClone(body);
+  const mask = s => maskText(s, vault, cfg, det);
+  const maskBlock = block => {
+    if (!block || typeof block !== 'object') return block;
+    if (block.type === 'tool_use' && block.input && typeof block.input === 'object') {
+      // tool_use.input keys are parameter names echoed in the response, so they get high-confidence key masking too (R2-CORE-09)
+      const { input, ...rest } = block;
+      return { ...mapLeavesGuarded(rest, mask, null, [], null, protocolValue), input: mapLeavesGuarded(input, mask, k => maskKey(k, vault, cfg, det)) };
+    }
+    return mapLeavesGuarded(block, mask, null, [], null, protocolValue);
+  };
   const maskContent = c => {
-    if (typeof c === 'string') return maskText(c, vault, cfg, det);
-    if (Array.isArray(c)) return c.map(block => {
-      if (block.type === 'text' && typeof block.text === 'string') return { ...block, text: maskText(block.text, vault, cfg, det) };
-      if (block.type === 'thinking' && typeof block.thinking === 'string') return { ...block, thinking: maskText(block.thinking, vault, cfg, det) };
-      if (block.type === 'tool_result') return { ...block, tool_use_id: maskStr(block.tool_use_id, vault, cfg, det), content: maskContent(block.content) };
-      if (block.type === 'tool_use' && block.input && typeof block.input === 'object') return { ...block, id: maskStr(block.id, vault, cfg, det), name: maskStr(block.name, vault, cfg, det), input: mapLeaves(block.input, s => maskText(s, vault, cfg, det)) };
-      if ((block.type === 'image' || block.type === 'document') && block.source && typeof block.source === 'object' && !Array.isArray(block.source)) {
-        // source.data is base64 binary; masking it would corrupt the block without hiding a secret
-        const { data, ...rest } = block.source;
-        const out = mapLeaves({ ...block, source: rest }, s => maskText(s, vault, cfg, det));
-        out.source.data = data;
-        return out;
-      }
-      return mapLeaves(block, s => maskText(s, vault, cfg, det));
-    });
-    return c;
+    if (typeof c === 'string') return mask(c);
+    if (Array.isArray(c)) return c.map(maskBlock);
+    return mapLeavesGuarded(c, mask, null, [], null, protocolValue);
   };
   if (b.system !== undefined) b.system = maskContent(b.system);
-  for (const msg of b.messages || []) msg.content = maskContent(msg.content);
-  for (const k of ['tools', 'metadata', 'tool_choice', 'mcp_servers', 'output_format']) {
-    if (b[k] !== undefined) b[k] = mapLeaves(b[k], s => maskText(s, vault, cfg, det), k === 'metadata');
+  for (const msg of Array.isArray(b.messages) ? b.messages : []) {
+    if (!msg || typeof msg !== 'object') continue;
+    msg.content = maskContent(msg.content);
+    for (const [k, v] of Object.entries(msg)) if (k !== 'content') defineOwn(msg, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, null, [], null, protocolValue));
+  }
+  for (const [k, v] of Object.entries(b)) {
+    if (k === 'system' || k === 'messages') continue;
+    if (k === 'metadata') { defineOwn(b, k, mapLeaves(v, mask, true)); continue; }
+    const keyFn = k === 'tools' || k === 'output_format' ? k2 => maskKey(k2, vault, cfg, det) : null;
+    defineOwn(b, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, keyFn, [], null, protocolValue));
   }
   return b;
 }
 
-function restErr(b, vault) {
-  if (b.error && typeof b.error.message === 'string') b.error = { ...b.error, message: restoreText(b.error.message, vault) };
-  return b;
-}
+// RT2-04: every string leaf (content, citations, annotations, extensions) is restored; unknown placeholders pass through.
+const restoreLeaves = (b, vault, skip = null) => mapLeavesGuarded(b, s => restoreText(s, vault), null, [], null, skip);
 
 export function restoreOpenAIResponse(body, vault) {
   const b = structuredClone(body);
-  const restContent = c => {
-    if (typeof c === 'string') return restoreText(c, vault);
-    if (Array.isArray(c)) return c.map(block => {
-      if (!block || typeof block !== 'object') return block;
-      if (typeof block.text === 'string') return { ...block, text: restoreText(block.text, vault) };
-      if (typeof block.refusal === 'string') return { ...block, refusal: restoreText(block.refusal, vault) };
-      return block;
-    });
-    return c;
-  };
+  // argument JSON restores through its string literals, so restored values keep their JSON escaping
+  const restoredArgs = new Set();
   for (const ch of b.choices || []) {
     const m = ch.message;
-    if (!m) continue;
-    m.content = restContent(m.content);
-    m.reasoning_content = restStr(m.reasoning_content, vault);
-    m.refusal = restStr(m.refusal, vault);
-    m.name = restStr(m.name, vault);
-    if (m.function_call?.name) m.function_call.name = restoreText(m.function_call.name, vault);
-    if (m.function_call?.arguments) m.function_call.arguments = restoreArgs(m.function_call.arguments, vault);
+    if (!m || typeof m !== 'object') continue;
+    if (m.function_call?.arguments) {
+      m.function_call.arguments = restoreArgs(m.function_call.arguments, vault);
+      restoredArgs.add(m.function_call.arguments);
+    }
     for (const tc of m.tool_calls || []) {
-      if (typeof tc.id === 'string') tc.id = restoreText(tc.id, vault);
-      if (typeof tc.function?.name === 'string') tc.function.name = restoreText(tc.function.name, vault);
-      if (tc.function?.arguments) tc.function.arguments = restoreArgs(tc.function.arguments, vault);
+      if (tc.function?.arguments) {
+        tc.function.arguments = restoreArgs(tc.function.arguments, vault);
+        restoredArgs.add(tc.function.arguments);
+      }
     }
   }
-  return restErr(b, vault);
+  return restoreLeaves(b, vault, (k, v) => k === 'arguments' && restoredArgs.has(v));
 }
 
 export function restoreAnthropicResponse(body, vault) {
   const b = structuredClone(body);
-  const rc = c => {
-    if (typeof c === 'string') return restoreText(c, vault);
-    if (Array.isArray(c)) return c.map(bl => {
-      if (bl.type === 'text' && typeof bl.text === 'string') return { ...bl, text: restoreText(bl.text, vault) };
-      if (bl.type === 'thinking' && typeof bl.thinking === 'string') return { ...bl, thinking: restoreText(bl.thinking, vault) };
-      if (bl.type === 'tool_use' && bl.input && typeof bl.input === 'object') return { ...bl, id: restStr(bl.id, vault), name: restStr(bl.name, vault), input: mapLeaves(bl.input, s => restoreText(s, vault)) };
-      return bl;
-    });
-    return c;
-  };
-  if (b.content) b.content = rc(b.content);
-  return restErr(b, vault);
+  // tool_use.input keys were masked on the request side and the provider echoes them, so restore keys too (R2-CORE-09)
+  const restoredInputs = new Set();
+  if (Array.isArray(b.content)) b.content = b.content.map(bl => {
+    if (!bl || typeof bl !== 'object' || bl.type !== 'tool_use' || !bl.input || typeof bl.input !== 'object') return bl;
+    const input = mapLeavesGuarded(bl.input, s => restoreText(s, vault), s => restoreText(s, vault));
+    restoredInputs.add(input);
+    return { ...bl, input };
+  });
+  return restoreLeaves(b, vault, (k, v) => v !== null && typeof v === 'object' && restoredInputs.has(v));
 }

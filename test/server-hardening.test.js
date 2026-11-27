@@ -79,7 +79,7 @@ test('startServer normalizes cfg: missing mode fails closed to mask', async () =
     assert.equal(hj.guard, 'llm-guard');
     assert.equal(typeof hj.version, 'string');
     assert.equal(hj.mode, 'mask');
-    assert.equal(hj.vaultSize, 0);
+    assert.ok(!('vaultSize' in hj), 'health no longer exposes vaultSize');
   } finally { await stop(proxy, mock); }
 });
 
@@ -278,7 +278,8 @@ test('B-10: relative secretFiles resolve from the config directory', async () =>
   try {
     const res = await fetch('http://' + HOST + ':' + proxy.port + '/');
     const j = await res.json();
-    assert.ok(j.vaultSize >= 1);
+    assert.ok(!('vaultSize' in j), 'health no longer exposes vaultSize');
+    assert.ok(proxy.vault.size >= 1, 'vault loaded the relative secret file');
   } finally { await proxy.close(); }
 });
 

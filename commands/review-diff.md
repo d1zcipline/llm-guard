@@ -4,5 +4,6 @@
 - SSE: holdback и порядок (никаких delta после stop/finish); JSON-экранирование в args/partial_json.
 - Regex: ReDoS; приоритеты перекрытий; короткие значения.
 - Логи: нет значений секретов и auth.
+- Границы: `%2F`/`%5C` в путях отклоняются, `Host`/`Origin` только loopback, reuse учитывает mode, бинарные поля не маскируются как текст, vault-эвикция документирована.
 ## Критерий приёмки
 Находки с severity и file:line; `make test` = 0; каждый critical/high закрыт regression-тестом.
