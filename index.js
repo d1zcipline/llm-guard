@@ -86,6 +86,50 @@ export async function guardStatus({ port, token, configs }) {
   return { health, routes: routeSummary(configs, port) };
 }
 
+// Live provider-row configs for routeSummary; null when the profile has no config editor.
+function readRowConfigs(ctx) {
+  const editor = ctx.get('configEditor');
+  if (!editor) return null;
+  try { return editor.entries().map(e => ({ id: e.options.id, config: e.options.config })); } catch { return null; }
+}
+
+// Plain ToolDefinition (raw JSON Schema, no dsh-tools import: the bundle stays zero-dep).
+export function guardToolDefinition({ configPath, readConfigs, tokenFile }) {
+  return {
+    name: 'llm_guard',
+    description: 'Inspect and set up the local llm-guard secret-masking proxy. action=status: running guard health and which provider routes point at it. action=doctor: the same plus findings with remedies (unprotected traffic, fail-closed overrides, mode mismatch, config problems). action=init-config: create config.json from the bundled example; never overwrites an existing file.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'doctor', 'init-config'], description: 'Operation to perform.' },
+        configPath: { type: 'string', description: 'Guard config.json path; relative paths resolve from the llm-guard package directory. Omit for the plugin row configPath or the package default.' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const cfgPath = args.configPath ?? configPath;
+      if (args.action === 'init-config') {
+        const res = initConfig(cfgPath);
+        return { ...res, nextSteps: res.created
+          ? ['set upstreams.*.baseURL if your gateway differs from the defaults', 'point provider routes at the proxy: Settings → Models → provider → Edit → Customized settings → Base URL', 'reload the plugin or restart the proxy to apply']
+          : ['config already exists; edit it and restart the proxy to apply'] };
+      }
+      let cfg = null;
+      let configError = null;
+      try { cfg = loadPluginConfig(resolveConfigPath(cfgPath)); } catch (e) { configError = e.message; }
+      const port = cfg?.port ?? 8787;
+      const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null });
+      const base = { configError, port, health: status.health, routes: status.routes };
+      if (args.action === 'status') return base;
+      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError }) };
+    },
+  };
+}
+
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Challenge-response (round 4, contract A2): the plugin sends a fresh nonce and expects HMAC-SHA256(token, nonce). The
@@ -205,8 +249,8 @@ export function rowConfig(config, logger) {
 
 export async function apply(ctx, config = {}) {
   const logger = ctx.logger('llm-guard');
+  const row = rowConfig(config, logger);
   await ctx.effect(async () => {
-    const row = rowConfig(config, logger);
     const cfg = loadPluginConfig(resolveConfigPath(row.configPath));
     // port:0 listens on an ephemeral port the baseURL override cannot know: the plugin would be green but bypassed (P2-14).
     if (cfg.port === 0) throw new Error('llm-guard: config port 0 is not supported by the plugin; the baseURL override needs a fixed port - set port in config.json');
@@ -250,5 +294,30 @@ export async function apply(ctx, config = {}) {
       throw e;
     }
     return () => started.close();
+  });
+  // Skill and tool live on the host registries when present; optional so minimal profiles keep the proxy-only plugin.
+  ctx.effect(() => {
+    const disposers = [];
+    const skills = ctx.get('skills');
+    if (skills) {
+      const file = path.join(packageDir, 'docs', 'skill-setup.md');
+      disposers.push(skills.register({
+        name: 'llm-guard-setup',
+        description: 'Установка, настройка и проверка llm-guard в DSH: config.json, baseURL-override маршрутов провайдеров, статус и диагностика инструментом llm_guard. Загружай при запросах про защиту LLM-трафика от утечки секретов.',
+        content: readFileSync(file, 'utf8'),
+        path: file,
+        resourceBase: { kind: 'directory', path: packageDir },
+        invocation: { modelInvocable: true, userInvocable: true },
+      }));
+    }
+    const tools = ctx.get('tools');
+    if (tools) {
+      disposers.push(tools.register(guardToolDefinition({
+        configPath: row.configPath,
+        readConfigs: () => readRowConfigs(ctx),
+        tokenFile: resolveTokenFile(),
+      })));
+    }
+    return () => { for (const d of disposers.reverse()) d(); };
   });
 }

@@ -46,6 +46,7 @@ function fakeCtx(logs = [], { throwOn = null } = {}) {
   return {
     logs,
     logger: () => ({ info: record('info'), warn: record('warn'), error: record('error'), debug() {} }),
+    get: () => undefined,
     async effect(body) { const d = await body(); if (d) disposers.push(d); },
     async dispose() { while (disposers.length) await disposers.pop()(); },
   };

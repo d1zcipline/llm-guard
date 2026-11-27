@@ -13,6 +13,7 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 - [docs/testing.md](docs/testing.md) — карта 272 тестов, canary, правило regression.
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
+- [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/init-config).
 - [CHANGELOG.md](CHANGELOG.md) — история релизов (Keep a Changelog, SemVer).
 
 ## Быстрый старт
@@ -24,7 +25,7 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 3. **Маршруты:** Settings → Models → провайдер → Edit → Customized settings → Base URL (ru: Настройки → Модели → … → Индивидуальные настройки → Базовый URL): Anthropic-протокол → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1` (api `openai-completions`). DSH сам пишет это в patch профиля (строки `llm-deepseek` и `llm-pi-ai`) — профильные файлы руками не редактируйте. Ключи DSH подставляет сам, прокси пробрасывает их upstream. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут.
 4. **Проверка:** из каталога пакета `make health` (при другом port: `make health PORT=8788`) — только «прокси жив»; маскирование доказывает живой canary — `commands/canary-run.md`.
 
-Прокси поднимается вместе с DSH и гасится при выгрузке; уже запущенный ручной экземпляр переиспользуется только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Смена config.json требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
+Агенту в новой сессии доступны инструмент `llm_guard` (status/doctor/init-config) и skill `llm-guard-setup` — настройка без чтения исходников. Прокси поднимается вместе с DSH и гасится при выгрузке; уже запущенный ручной экземпляр переиспользуется только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Смена config.json требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
 
 ### Вручную (Rex/любой терминал)
 `cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:

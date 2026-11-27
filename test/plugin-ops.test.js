@@ -1,11 +1,11 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { apply, initConfig, routeSummary, doctorFindings, guardStatus } from '../index.js';
+import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition } from '../index.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageDir = path.join(here, '..');
@@ -13,13 +13,39 @@ const tmpDir = path.join(here, '.tmp');
 fs.mkdirSync(tmpDir, { recursive: true });
 const runId = `${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
 
-function fakeCtx() {
+function fakeCtx(services = {}) {
   const disposers = [];
   return {
     logger: () => ({ info() {}, warn() {}, error() {}, debug() {} }),
+    get: name => services[name],
     async effect(body) { const d = await body(); if (d) disposers.push(d); },
     async dispose() { while (disposers.length) await disposers.pop()(); },
   };
+}
+
+// Stage-3 tests start real proxies: isolate the runtime credential like plugin.test.js (R4-REV-03).
+const tokenFile = path.join(tmpDir, `${runId}-ops-token`);
+process.env.LLM_GUARD_TOKEN_FILE = tokenFile;
+after(() => fs.rmSync(tokenFile, { force: true }));
+
+async function freePort() {
+  const server = http.createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+function writeOpsConfig(name, port, extra = {}) {
+  const file = path.join(tmpDir, `${runId}-${name}`);
+  fs.writeFileSync(file, JSON.stringify({
+    port,
+    mode: 'mask',
+    upstreams: { anthropic: { baseURL: 'http://127.0.0.1:9' }, openai: { baseURL: 'http://127.0.0.1:9' } },
+    auditFile: path.join(tmpDir, `${runId}-ops-audit.jsonl`),
+    ...extra,
+  }));
+  return file;
 }
 
 test('initConfig creates the config from the example with 0600', () => {
@@ -142,4 +168,69 @@ test('guardStatus on a dead port yields null health and the fail-closed diagnosi
   assert.equal(status.health, null);
   const f = doctorFindings({ health: status.health, cfg: { port }, routes: status.routes });
   assert.equal(f[0].code, 'fail-closed');
+});
+
+test('llm_guard tool: init-config creates and never overwrites', async () => {
+  const target = path.join(tmpDir, `${runId}-tool-init.json`);
+  const tool = guardToolDefinition({ configPath: target, readConfigs: () => null, tokenFile });
+  const first = await tool.execute({ action: 'init-config' });
+  assert.equal(first.created, true);
+  assert.ok(first.nextSteps.length >= 2);
+  const second = await tool.execute({ action: 'init-config' });
+  assert.equal(second.created, false);
+  fs.rmSync(target, { force: true });
+});
+
+test('llm_guard tool: status and doctor against a verified guard', async (t) => {
+  const token = 'd'.repeat(64);
+  fs.writeFileSync(tokenFile, token + '\n', { mode: 0o600 });
+  const stand = await fakeHealth({ ok: true, guard: 'llm-guard', mode: 'mask', version: '2.2.0' }, token);
+  t.after(() => stand.close());
+  const cfgFile = writeOpsConfig('tool-status.json', stand.port);
+  const tool = guardToolDefinition({ configPath: cfgFile, readConfigs: () => [{ id: 'llm-deepseek', config: { baseURL: `http://127.0.0.1:${stand.port}` } }], tokenFile });
+  const status = await tool.execute({ action: 'status' });
+  assert.equal(status.health.guard, true);
+  assert.equal(status.routes[0].guarded, true);
+  assert.equal(status.configError, null);
+  const doctor = await tool.execute({ action: 'doctor' });
+  assert.deepEqual(doctor.findings, []);
+});
+
+test('llm_guard tool: doctor reports the config error with a recipe', async () => {
+  const tool = guardToolDefinition({ configPath: path.join(tmpDir, `${runId}-nope.json`), readConfigs: () => null, tokenFile });
+  const res = await tool.execute({ action: 'doctor' });
+  assert.match(res.configError, /config file not found/);
+  assert.ok(res.findings.some(f => f.code === 'config' && f.severity === 'error'));
+});
+
+test('llm_guard tool: render emits compact JSON text', () => {
+  const tool = guardToolDefinition({ configPath: null, readConfigs: () => null, tokenFile });
+  assert.deepEqual(tool.output.render({}, { a: 1 }), [{ type: 'text', text: '{"a":1}' }]);
+});
+
+test('apply registers the skill and tool, and dispose removes both', async () => {
+  fs.writeFileSync(tokenFile, 'e'.repeat(64) + '\n', { mode: 0o600 });
+  const registered = { skills: [], tools: [] };
+  const services = {
+    skills: { register: s => { registered.skills.push(s); return () => { registered.skills.pop(); }; } },
+    tools: { register: d => { registered.tools.push(d); return () => { registered.tools.pop(); }; } },
+  };
+  const ctx = fakeCtx(services);
+  const port = await freePort();
+  await apply(ctx, { configPath: writeOpsConfig('tool-reg.json', port) });
+  assert.equal(registered.skills[0].name, 'llm-guard-setup');
+  assert.ok(registered.skills[0].content.includes('## Процедура'));
+  assert.equal(registered.skills[0].invocation.modelInvocable, true);
+  assert.equal(registered.tools[0].name, 'llm_guard');
+  await ctx.dispose();
+  assert.equal(registered.skills.length, 0);
+  assert.equal(registered.tools.length, 0);
+});
+
+test('apply stays proxy-only when skills/tools services are absent', async () => {
+  fs.writeFileSync(tokenFile, 'e'.repeat(64) + '\n', { mode: 0o600 });
+  const ctx = fakeCtx();
+  const port = await freePort();
+  await apply(ctx, { configPath: writeOpsConfig('tool-nosvc.json', port) });
+  await ctx.dispose();
 });
