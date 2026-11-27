@@ -48,6 +48,44 @@ export function initConfig(configPath) {
   return { created: true, path: target };
 }
 
+// Which provider routes point at the guard. configs: live row configs [{id, config}] (configEditor.entries()).
+export function routeSummary(configs, port) {
+  const root = `http://127.0.0.1:${port}`;
+  const routes = [];
+  for (const { id, config } of configs ?? []) {
+    if (id === 'llm-deepseek') routes.push({ route: id, baseURL: config?.baseURL ?? null });
+    if (id === 'llm-pi-ai') {
+      for (const [name, p] of Object.entries(config?.providers ?? {})) routes.push({ route: `${id}:${name}`, baseURL: p?.baseURL ?? null });
+    }
+  }
+  return routes.map(r => ({ ...r, guarded: r.baseURL === root || r.baseURL === `${root}/v1` }));
+}
+
+// One diagnosis shared by the agent tool and the UI; pure so every case is testable without DSH.
+// health: probeGuard result (null = nothing answers, {foreign} = unauthenticated, {guard,mode,version} = verified).
+export function doctorFindings({ health, cfg, routes, configError }) {
+  const findings = [];
+  const guarded = (routes ?? []).filter(r => r.guarded);
+  if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
+  if (health?.foreign) {
+    findings.push({ severity: 'error', code: 'foreign-port', message: `port ${cfg?.port} answers but is not an authenticated llm-guard`, remedy: 'stop the foreign process or change port in config.json' });
+  } else if (!health?.guard) {
+    if (guarded.length) findings.push({ severity: 'error', code: 'fail-closed', message: `${guarded.length} route(s) point at the guard but it is not running; protected requests fail`, remedy: 'enable the plugin or run make start, or remove the baseURL overrides' });
+    else findings.push({ severity: 'info', code: 'stopped', message: 'guard is not running and no route points at it', remedy: 'enable the plugin to start protecting traffic' });
+  } else {
+    if (!guarded.length) findings.push({ severity: 'warn', code: 'unprotected', message: 'guard is running but no provider route points at it; traffic is NOT masked', remedy: 'Settings → Models → provider → Edit → Customized settings → Base URL → the guard URL' });
+    if (health.mode === 'audit') findings.push({ severity: 'warn', code: 'audit-mode', message: 'guard runs in audit mode: traffic is logged but NOT masked', remedy: 'set mode=mask in config.json and restart the proxy' });
+    if (cfg && health.mode !== cfg.mode) findings.push({ severity: 'error', code: 'mode-mismatch', message: `guard runs mode=${health.mode} but config asks mode=${cfg.mode}`, remedy: 'restart the guard with the configured mode' });
+  }
+  return findings;
+}
+
+// token null/absent -> health null (nothing can be verified); the caller resolves the token file.
+export async function guardStatus({ port, token, configs }) {
+  const health = await probeGuard(port, token);
+  return { health, routes: routeSummary(configs, port) };
+}
+
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Challenge-response (round 4, contract A2): the plugin sends a fresh nonce and expects HMAC-SHA256(token, nonce). The
