@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <defs>
+    <marker id="lg-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#64748b"/>
+    </marker>
+    <mask id="lg-keyhole">
+      <rect x="250" y="80" width="140" height="172" fill="white"/>
+      <circle cx="320" cy="152" r="13" fill="black"/>
+      <path d="M313 160 h14 l-3 32 h-8 z" fill="black"/>
+    </mask>
+  </defs>
+  <rect x="48" y="100" width="116" height="100" rx="10" fill="#60a5fa" stroke="#1d4ed8" stroke-width="2"/>
+  <path d="M58 100 h96 a10 10 0 0 1 10 10 v14 h-116 v-14 a10 10 0 0 1 10 -10 z" fill="#3b82f6"/>
+  <circle cx="64" cy="112" r="4" fill="#eff6ff"/>
+  <circle cx="78" cy="112" r="4" fill="#eff6ff"/>
+  <circle cx="92" cy="112" r="4" fill="#eff6ff"/>
+  <rect x="62" y="140" width="88" height="8" rx="4" fill="#dbeafe"/>
+  <rect x="62" y="156" width="64" height="8" rx="4" fill="#dbeafe"/>
+  <rect x="62" y="172" width="76" height="8" rx="4" fill="#dbeafe"/>
+  <path d="M320 88 L384 110 V166 C384 206 354 232 320 244 C286 232 256 206 256 166 V110 Z" fill="#10b981" stroke="#047857" stroke-width="2" mask="url(#lg-keyhole)"/>
+  <rect x="476" y="104" width="112" height="96" rx="10" fill="#94a3b8" stroke="#475569" stroke-width="2"/>
+  <rect x="490" y="120" width="84" height="14" rx="4" fill="#475569"/>
+  <rect x="490" y="145" width="84" height="14" rx="4" fill="#475569"/>
+  <rect x="490" y="170" width="84" height="14" rx="4" fill="#475569"/>
+  <circle cx="566" cy="127" r="3" fill="#4ade80"/>
+  <circle cx="566" cy="152" r="3" fill="#4ade80"/>
+  <circle cx="566" cy="177" r="3" fill="#4ade80"/>
+  <line x1="164" y1="128" x2="250" y2="128" stroke="#64748b" stroke-width="3" marker-end="url(#lg-arrow)"/>
+  <line x1="388" y1="128" x2="470" y2="128" stroke="#64748b" stroke-width="3" marker-end="url(#lg-arrow)"/>
+  <line x1="476" y1="176" x2="390" y2="176" stroke="#64748b" stroke-width="3" marker-end="url(#lg-arrow)"/>
+  <line x1="252" y1="176" x2="170" y2="176" stroke="#64748b" stroke-width="3" marker-end="url(#lg-arrow)"/>
+  <rect x="190" y="117" width="36" height="22" rx="6" fill="#fbbf24" stroke="#b45309" stroke-width="1.5"/>
+  <circle cx="200" cy="128" r="4" fill="none" stroke="#78350f" stroke-width="2.5"/>
+  <line x1="204" y1="128" x2="219" y2="128" stroke="#78350f" stroke-width="2.5"/>
+  <line x1="215" y1="128" x2="215" y2="133" stroke="#78350f" stroke-width="2.5"/>
+  <rect x="412" y="117" width="36" height="22" rx="6" fill="#cbd5e1" fill-opacity="0.22" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3"/>
+  <rect x="412" y="165" width="36" height="22" rx="6" fill="#cbd5e1" fill-opacity="0.22" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3"/>
+  <rect x="190" y="165" width="36" height="22" rx="6" fill="#fbbf24" stroke="#b45309" stroke-width="1.5"/>
+  <circle cx="200" cy="176" r="4" fill="none" stroke="#78350f" stroke-width="2.5"/>
+  <line x1="204" y1="176" x2="219" y2="176" stroke="#78350f" stroke-width="2.5"/>
+  <line x1="215" y1="176" x2="215" y2="181" stroke="#78350f" stroke-width="2.5"/>
+</svg>

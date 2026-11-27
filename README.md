@@ -11,21 +11,29 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 - [docs/operations.md](docs/operations.md) — запуск/остановка, полный справочник config, reuse ручного экземпляра, audit, интеграция DSH, fallback.
 - [docs/security.md](docs/security.md) — модель угроз, границы защиты, vault trade-off, аутентификация reuse, остаточные риски.
 - [docs/testing.md](docs/testing.md) — карта 272 тестов, canary, правило regression.
+- [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
 - [CHANGELOG.md](CHANGELOG.md) — история релизов (Keep a Changelog, SemVer).
 
 ## Быстрый старт
-Два режима, могут сочетаться:
-- **DSH-плагин:** установка бандла — Plugins → Add plugin (локальная директория пакета) или `plugin_manager install_bundle`; DSH сам пишет профиль, не редактируйте профильные файлы руками. Прокси поднимается вместе с DSH и гасится при выгрузке; уже запущенный ручной экземпляр переиспользуется только после challenge-response аутентификации (`docs/security.md`). Тумблер — в Plugins.
-- **Вручную (Rex/любой терминал):** `cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:
+Два режима, могут сочетаться.
+
+### DSH-плагин — пошагово
+1. **Установка:** Plugins → Add plugin → локальная директория пакета (или `plugin_manager install_bundle`). DSH сам пишет профиль; профильные файлы руками не редактируйте. Тумблер — в Plugins.
+2. **Конфиг:** `cp config.example.json config.json` в каталоге пакета; оставьте дефолтные `upstreams.*.baseURL` или укажите свой шлюз (и `secretFiles` при необходимости). Без config.json активация плагина падает.
+3. **Маршруты:** Settings → Models → провайдер → Edit → Customized settings → Base URL (ru: Настройки → Модели → … → Индивидуальные настройки → Базовый URL): Anthropic-протокол → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1` (api `openai-completions`). DSH сам пишет это в patch профиля (строки `llm-deepseek` и `llm-pi-ai`) — профильные файлы руками не редактируйте. Ключи DSH подставляет сам, прокси пробрасывает их upstream. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут.
+4. **Проверка:** из каталога пакета `make health` (при другом port: `make health PORT=8788`) — только «прокси жив»; маскирование доказывает живой canary — `commands/canary-run.md`.
+
+Прокси поднимается вместе с DSH и гасится при выгрузке; уже запущенный ручной экземпляр переиспользуется только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Смена config.json требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
+
+### Вручную (Rex/любой терминал)
+`cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:
 ```
 make start            # слушает 127.0.0.1:8787 (config.port), foreground; остановить — Ctrl+C
 make health           # проверка (при другом port: make health PORT=8788)
 make test             # все 272 теста; make quick — быстрая юнит-петля
 ```
-Ручной экземпляр переживает перезапуск DSH. Прокси должен работать во время защищённых сессий: выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override.
-
-В DSH baseURL-override маршрутов провайдеров направьте на прокси (Anthropic → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1`, api `openai-completions`) через поддерживаемую конфигурацию профиля/пресета. Ключи DSH подставляет сам, прокси пробрасывает их upstream. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
+Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
 
 ## config.json — минимум
 Шаблон — `config.example.json`; локальный `config.json` в .gitignore. Конфиг читается один раз при старте: правка требует перезапуска прокси (он очищает vault); невалидный конфиг → ошибка старта.
