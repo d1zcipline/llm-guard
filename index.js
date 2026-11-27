@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, guardTokenPath, readGuardToken, guardAuthProof } from './src/config.js';
@@ -23,11 +23,29 @@ function loadPluginConfig(configPath) {
   try {
     return loadConfig(configPath);
   } catch (e) {
+    if (e?.code === 'ENOENT') {
+      throw new Error('llm-guard: config file not found: ' + (configPath ?? path.join(packageDir, 'config.json')) + '; copy config.example.json to config.json in ' + packageDir + ', or set configPath in the plugin row');
+    }
     if (e instanceof SyntaxError || /JSON/i.test(String(e?.message))) {
       throw new Error('config ' + (configPath ?? '(default config.json)') + ': invalid JSON (file contents are not logged)');
     }
     throw e;
   }
+}
+
+// Creates the local config from the bundled example. 'wx' makes "never overwrite" atomic against a concurrent writer;
+// 0600 matches the local config convention (it names secretFiles paths).
+export function initConfig(configPath) {
+  const target = resolveConfigPath(configPath) ?? path.join(packageDir, 'config.json');
+  let content;
+  try { content = readFileSync(path.join(packageDir, 'config.example.json'), 'utf8'); } catch { throw new Error('llm-guard: config.example.json not found in ' + packageDir); }
+  try {
+    writeFileSync(target, content, { mode: 0o600, flag: 'wx' });
+  } catch (e) {
+    if (e?.code === 'EEXIST') return { created: false, path: target };
+    throw e;
+  }
+  return { created: true, path: target };
 }
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
