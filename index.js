@@ -304,6 +304,8 @@ export async function apply(ctx, config = {}) {
       disposers.push(skills.register({
         name: 'llm-guard-setup',
         description: 'Установка, настройка и проверка llm-guard в DSH: config.json, baseURL-override маршрутов провайдеров, статус и диагностика инструментом llm_guard. Загружай при запросах про защиту LLM-трафика от утечки секретов.',
+        // validateDefinition requires source at load time; register() only fills invocation/provider.
+        source: 'runtime',
         content: readFileSync(file, 'utf8'),
         path: file,
         resourceBase: { kind: 'directory', path: packageDir },

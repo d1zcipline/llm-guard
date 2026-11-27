@@ -221,6 +221,7 @@ test('apply registers the skill and tool, and dispose removes both', async () =>
   assert.equal(registered.skills[0].name, 'llm-guard-setup');
   assert.ok(registered.skills[0].content.includes('## Процедура'));
   assert.equal(registered.skills[0].invocation.modelInvocable, true);
+  assert.equal(registered.skills[0].source, 'runtime', 'load-time validation requires a string source');
   assert.equal(registered.tools[0].name, 'llm_guard');
   await ctx.dispose();
   assert.equal(registered.skills.length, 0);
