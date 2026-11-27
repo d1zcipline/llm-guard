@@ -330,28 +330,31 @@ test('LIVE-1: values below 8 chars stay inline and never enter the global matche
   assert.equal(restoreText(masked, v), src);
 });
 
-test('LIVE-1: vault size is capped with LRU eviction and a runtime warning', () => {
+test('LIVE-1: hot vault is capped, sniffed overflow is demoted to the cold store (R3-REV-09)', () => {
   const v = new Vault();
-  for (let i = 0; i < MAX_VAULT_ENTRIES + 50; i++) v.register('canary-' + String(i).padStart(6, '0') + '-value-x', 'SECRET');
+  // sniffed type (not SECRET): explicit secretFiles values are pinned and never demoted (R4-REV-01)
+  for (let i = 0; i < MAX_VAULT_ENTRIES + 50; i++) v.register('canary-' + String(i).padStart(6, '0') + '-value-x', 'AWS');
   assert.equal(v.size, MAX_VAULT_ENTRIES);
   assert.ok(v.evictions >= 50);
+  assert.ok(v.coldSize >= 50);
   assert.ok(v.runtimeWarnings.some(w => w.reason === 'vault-capacity'));
-  assert.equal(v.byPlaceholder.size, v.size);
+  // demotion keeps the placeholder alive: hot + cold entries cover every registration
+  assert.equal(v.byPlaceholder.size, v.size + v.coldSize);
 });
 
 test('LIVE-1: recently restored values survive eviction (LRU)', () => {
   const v = new Vault();
-  for (let i = 0; i < MAX_VAULT_ENTRIES; i++) v.register('canary-' + String(i).padStart(6, '0') + '-value-x', 'SECRET');
+  for (let i = 0; i < MAX_VAULT_ENTRIES; i++) v.register('canary-' + String(i).padStart(6, '0') + '-value-x', 'AWS');
   const touched = 'canary-000000-value-x';
   v.restore(v.byValue.get(touched));
-  for (let i = 0; i < 10; i++) v.register('later-' + String(i).padStart(3, '0') + '-value-y', 'SECRET');
+  for (let i = 0; i < 10; i++) v.register('later-' + String(i).padStart(3, '0') + '-value-y', 'AWS');
   assert.ok(v.byValue.has(touched), 'restored value must be kept');
   assert.ok(!v.byValue.has('canary-000001-value-x'), 'the oldest untouched value must be evicted');
 });
 
 test('LIVE-1: vault eviction is reported to the audit', () => {
   const v = new Vault();
-  for (let i = 0; i < MAX_VAULT_ENTRIES; i++) v.register('canary-' + String(i).padStart(6, '0') + '-value-x', 'SECRET');
+  for (let i = 0; i < MAX_VAULT_ENTRIES; i++) v.register('canary-' + String(i).padStart(6, '0') + '-value-x', 'AWS');
   const det = [];
   maskText('password=' + 'fresh' + 'SecretValue42', v, cfg, det);
   assert.ok(det.some(d => d.type === 'VAULT_EVICT' && d.evicted > 0));

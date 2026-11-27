@@ -3,6 +3,37 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [2.2.0] — 2026-11-27
+Раунд 4: закрытие документированных остатков после ремедиации 2.1.0 и независимого ревью. Приёмка — полный `make test` оркестратора: **272/272 pass, 0 fail, 0 skip**.
+
+### Security
+- **P2-4 — аутентификация health (challenge-response, контракт A2)**: сервер при старте создаёт runtime-токен `.guard-token` в каталоге пакета — 32 случайных байта hex (64 символа), режим 0600, `writeFileSync flag:'wx'` + re-read при `EEXIST` (идемпотентно, параллельные старты безопасны), файл в `.gitignore` и не публикуется в npm. `GET /` остаётся публичным `{ok,guard,version,mode}`; на заголовок `x-guard-challenge` (16 случайных байт hex, свежий на каждую пробу) сервер отдаёт `authProof = HMAC-SHA256(token, challenge)` hex. Сам токен и `x-guard-token` по сети НЕ передаются и не принимаются; proof не эхо-ится как токен, не пишется в audit и не форвардится upstream. Плагин читает тот же файл (`guardTokenPath`/`readGuardToken` из `src/config.js`), локально вычисляет ожидаемый proof и сравнивает через `timingSafeEqual`; reuse только при совпадении proof + валидной форме + согласованном mode. Нет токен-файла/нет `authProof`/несовпадение/чужой сервис/ручной экземпляр <2.2.0 → fail-closed, свой сервер → EADDRINUSE. Watchdog шлёт свежий nonce на каждую проверку (подмена/смерть/смена mode → warn без авто-рестарта). Остатки (честно, в `docs/security.md`): same-user attacker может прочитать 0600-файл и вычислить proof (фундаментальный остаток), DoS занятием порта (fail-closed); пассивная и активная подделка health закрыты — squatter видит challenge, но без токена не вычислит HMAC, replay отвергается свежим nonce; удаление/порча `.guard-token` при работающем guard → fail-closed (рестарт/удалить файл).
+- **R3-REV-09 — cold restore-store**: hot-vault кап (≤10 000 demotable-значений / 8 MiB). Явные `secretFiles`-секреты (SECRET) **pinned**: не демутируются, флуд трафика не отключает их маскирование; pinned могут превышать hot-кап — размер ограничен конфигом оператора (R4-REV-01). Снуханные значения демутируются в bounded cold restore-only store (`MAX_COLD_ENTRIES` 200 000 / `MAX_COLD_CHARS` 64 MiB) — перестают глобально матчиться (потеря маскирования без rule-детекта), restore сохраняется (`VAULT_EVICT` = demotion), при повторном детекте возвращаются hot; после cold-капа restore теряется (`VAULT_COLD_DROP`). Один экстремальный запрос с 120k уникальных секретов больше не оставляет 90k placeholder'ов без restore.
+- **R3-REV-11 — chunked-нормализация >4M**: любой вход с не-ASCII нормализуется (raw-скан остаётся только для чистого ASCII — NFKC там нечего обфусцировать); тела >4M UTF-16 и expansion-переполнение cleaned-бюджета идут чанковым окном «ядро 128 KiB + lookahead-tail 64 KiB»: правило-спаны (≤512 символов) на границе видны целиком, спаны из lookahead отдаются следующему окну (маскирование ровно один раз), PEM/vault детектируются по всему телу. Degraded-чанкинг span-dense тел — 64 KiB + lookahead 4 KiB. Остатки (патология): whitespace-free токен >4 KiB на forced-cut, vault-значения с whitespace после 4096 защищённых совпадений, а в chunked-пути — токен >64 KiB carry на forced-границе. Цена: >4M unicode-тела идут chunked-нормализацией (32 МБ mixed ≈3.28 с / peak RSS 146–153 МБ, линейно), ASCII >4M остаётся raw; cliff: 32 МБ ASCII 0.47 с → любое не-ASCII 3.28 с; 4 МБ obfuscated AWS: leak 3/3 → 0/3.
+
+### Changed
+- **R3-REV-10 (partial)**: `Host` с trailing dot (`localhost.`) принимается; `Origin: null` остаётся 403 by design — null-origin + loopback Host неотличим от известного DNS-rebinding-вектора.
+- Health: форма публичного ответа не менялась; при challenge-заголовке добавляется `authProof` (HMAC, не токен); `vaultSize` отсутствует.
+- Версия 2.2.0 (semver; health `version`).
+
+### Fixed (независимое ревью раунда 4)
+- **R4-REV-01**: cold-демотация больше не отключает маскирование явных `secretFiles` — SECRET/pinned не демутируются: их маскирование не зависит от трафика, размер ограничен конфигом оператора, поэтому pinned могут превышать hot-кап. Демотация — только sniffed-значения: для них это потеря и матчинга, и маскирования (restore сохраняется в cold store до cold-капа, повторный детект промоутит под старым placeholder); `VAULT_EVICT` = демотации sniffed.
+- **R4-REV-02**: `0600` применяется и в EEXIST-пути — предсозданный `.guard-token` 0644 не остаётся world-readable.
+- **R4-REV-03**: supported seam `LLM_GUARD_TOKEN_FILE` — плагин и запускаемый им guard читают/создают токен по указанному пути; plugin-тесты работают на tmp-файле и никогда не трогают боевой `.guard-token` (+1 регресс-тест на изоляцию).
+- **R4-REV-04**: audit пишет агрегированные `markers` (`count`/`evicted`/`dropped`/`degraded`) для `VAULT_EVICT`/`VAULT_COLD_DROP`/`DETECT_LIMIT`/`PRIVATE_KEY_UNTERMINATED` — масштаб потерь виден без значений.
+- **R4-REV-05**: задокументировано требование writable-каталога пакета (или предсозданный `.guard-token` 0600) в README/operations/security.
+- **R4-REV-06**: исправлены оценки стоимости в доках: 32 МБ mixed unicode ≈3.28 с / peak RSS 146–153 МБ (не 466 МБ); cliff — 32 МБ ASCII 0.47 с → любое не-ASCII 3.28 с.
+- **R4-REV-07**: побочный эффект «токен создаётся до listen() при EADDRINUSE» задокументирован как безвредный (late-probe его использует).
+- **R4-REV-08**: старые plugin-тесты reuse-по-форме заменены challenge-response-версиями (не skip/only), покрытие выросло.
+- **R4-REV-09**: документированные остатки подтверждены ревью (токен >64 KiB carry на forced-границе, degraded >4 KiB, vault после 4096 защищённых совпадений, cold-cap drops) — оставлены как принятые, реалистичные rule-токены (≤512) на границах маскируются полно.
+
+### Added
+- `.guard-token` в `.gitignore`; `guardTokenPath`/`readGuardToken`/`guardAuthProof` в `src/config.js`; `startServer(cfg, opts)` принимает `opts.tokenFile`; supported seam `LLM_GUARD_TOKEN_FILE` для плагина и его guard.
+- Документация: P2-4 (что закрывает токен и какие остатки приняты), cold restore-store, chunked-нормализация >4M, `VAULT_COLD_DROP`, отказ от переиспользования дореличных (<2.2.0) ручных экземпляров.
+
+### Tests
+- Регресс-тесты round4: `test/server-round4.test.js` (генерация/идемпотентность токена, 0600 и в EEXIST-пути, public health без эха токена, `authProof` только для валидного `x-guard-challenge` и равен HMAC, `x-guard-token` не принимается, audit-`markers` с счётчиками, токен/proof не уходят upstream/в audit), `test/core-round4.test.js` (cold restore-store, pinned SECRET, chunked-нормализация >4M), `test/plugin.test.js` (reuse только при совпадении challenge-response proof, статичный скваттер с `authProof`/`authenticated:true` → отказ, replay старого proof → отказ, отсутствие токен-файла/неверный ключ → fail-closed, старый экземпляр, watchdog со свежим nonce, `LLM_GUARD_TOKEN_FILE`-изоляция). Итого **272 теста / 272 pass / 0 fail / 0 skip** (финальная приёмка): +5 к 267 (core-round4 +3, server-round4 +1, plugin +1), +141 к 131.
+
 ## [2.1.0] — 2026-11-27
 Ремедиация раунда 3 по итогам полного аудита 2.0.0 (находки раунда 2: 1 CRITICAL, 3 HIGH, 9 MEDIUM, 34 LOW, 22 INFO). Каждый фикс закрыт regression-тестом; приёмка — полный `make test` оркестратора.
 
@@ -117,6 +148,7 @@
 - DSH-бандл плагин с гибридным запуском (авто-старт в хосте / reuse ручного экземпляра).
 - 85→88 тестов, config.example.json, документация.
 
+[2.2.0]: https://github.com/d1zcipline/llm-guard/releases/tag/v2.2.0
 [2.1.0]: https://github.com/d1zcipline/llm-guard/releases/tag/v2.1.0
 [2.0.0]: https://github.com/d1zcipline/llm-guard/releases/tag/v2.0.0
 [1.0.0]: https://github.com/d1zcipline/llm-guard/releases/tag/v1.0.0

@@ -1,7 +1,8 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig } from './src/config.js';
+import { loadConfig, guardTokenPath, readGuardToken, guardAuthProof } from './src/config.js';
 import { startServer } from './src/server.js';
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
@@ -31,8 +32,9 @@ function loadPluginConfig(configPath) {
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// The marker and field types are a shape check, not authentication: any local process able to own the port can mimic
-// them. This rejects accidental {ok:true} services; the residual forged-instance risk is documented in docs/security.md (P2-4).
+// Challenge-response (round 4, contract A2): the plugin sends a fresh nonce and expects HMAC-SHA256(token, nonce). The
+// token itself never crosses the socket, so a process that squats the port cannot forge a proof without reading the
+// 0600 token file; a fresh nonce per probe also makes replaying a captured proof useless.
 function validHealth(body) {
   return body?.ok === true
     && body.guard === 'llm-guard'
@@ -40,13 +42,43 @@ function validHealth(body) {
     && typeof body.version === 'string' && body.version.length > 0;
 }
 
-async function probeGuard(port) {
+const CHALLENGE_HEX_BYTES = 16;
+function newChallenge() { return randomBytes(CHALLENGE_HEX_BYTES).toString('hex'); }
+
+function proofMatches(expected, presented) {
+  if (typeof presented !== 'string') return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(presented, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// The token file is runtime state: a missing/corrupt file means "cannot authenticate", never a crash.
+// LLM_GUARD_TOKEN_FILE is the supported isolation seam for tests/containers: without it the plugin and the guard it
+// starts share the package runtime file, and a test run could rewrite the live credential (R4-REV-03).
+function resolveTokenFile() {
+  return process.env.LLM_GUARD_TOKEN_FILE || guardTokenPath;
+}
+function readToken(file) {
+  try { return readGuardToken(file); } catch { return null; }
+}
+
+async function probeGuard(port, token) {
+  // Without the key nothing can be verified: treat the instance as foreign and let the caller fail closed.
+  if (typeof token !== 'string' || !token) return null;
+  const challenge = newChallenge();
   try {
     // redirect:'error' keeps the guard-wide invariant: a local 302 must not become an external health fetch.
-    const res = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000), redirect: 'error' });
+    const res = await fetch(`http://127.0.0.1:${port}/`, {
+      headers: { 'x-guard-challenge': challenge },
+      signal: AbortSignal.timeout(1000),
+      redirect: 'error',
+    });
     const body = await res.json();
     if (!res.ok || body?.ok !== true) return null;
-    if (!validHealth(body)) return { foreign: true };
+    if (!validHealth(body)) return { foreign: 'marker' };
+    // Only a process holding the token file can answer the fresh nonce; a stale manual build (<2.2.0 token protocol)
+    // and any port squatter without the file fail here (fail-closed, operator restarts the manual instance).
+    if (!proofMatches(guardAuthProof(token, challenge), body.authProof)) return { foreign: 'unauthenticated' };
     return { guard: true, mode: body.mode, version: body.version };
   } catch {
     return null;
@@ -55,9 +87,9 @@ async function probeGuard(port) {
 
 // A manual instance may still be binding, or its health may be over the concurrency cap for a moment: a single probe
 // is a race that ends in EADDRINUSE instead of reuse (P2-3).
-async function probeGuardWithRetry(port) {
+async function probeGuardWithRetry(port, token) {
   for (let attempt = 1; attempt <= PROBE_ATTEMPTS; attempt++) {
-    const found = await probeGuard(port);
+    const found = await probeGuard(port, token);
     if (found) return found;
     if (attempt < PROBE_ATTEMPTS) await delay(PROBE_BACKOFF_MS * attempt);
   }
@@ -76,10 +108,10 @@ function assertReusable(health, cfg) {
 }
 
 // A reused instance is checked only at activation otherwise: a dead or re-moded guard goes unnoticed while DSH runs (P2-15).
-export function startHealthWatchdog(port, { mode, logger, intervalMs = WATCHDOG_INTERVAL_MS }) {
+export function startHealthWatchdog(port, { mode, logger, intervalMs = WATCHDOG_INTERVAL_MS, token = null }) {
   let unhealthy = false;
   const timer = setInterval(async () => {
-    const found = await probeGuard(port);
+    const found = await probeGuard(port, token);
     const bad = !found?.guard || found.mode !== mode;
     if (bad && !unhealthy) {
       // No auto-restart: the manual instance belongs to the operator; warn loudly and keep DSH's lifecycle intact.
@@ -93,7 +125,7 @@ export function startHealthWatchdog(port, { mode, logger, intervalMs = WATCHDOG_
   return () => clearInterval(timer);
 }
 
-function reuseGuard(health, cfg, logger) {
+function reuseGuard(health, cfg, logger, token) {
   assertReusable(health, cfg);
   if (health.mode === 'audit') {
     logger.warn('reusing an audit-mode llm-guard on 127.0.0.1:%d: traffic is logged but NOT masked (the plugin config also asks for audit)', cfg.port);
@@ -102,8 +134,8 @@ function reuseGuard(health, cfg, logger) {
     // Health version is package.json semver, not build identity: stay in reuse (A-5 decision) but make the delta visible.
     logger.warn('llm-guard on 127.0.0.1:%d runs version %s, this bundle is %s; reusing it - restart the instance to run this build', cfg.port, health.version, ownVersion);
   }
-  logger.info('reusing external llm-guard on 127.0.0.1:%d', cfg.port);
-  return startHealthWatchdog(cfg.port, { mode: health.mode, logger });
+  logger.info('reusing external llm-guard on 127.0.0.1:%d (challenge-response verified with .guard-token)', cfg.port);
+  return startHealthWatchdog(cfg.port, { mode: health.mode, logger, token });
 }
 
 // Row config carries only configPath; composition may pass null, and other row keys are not proxy settings (P2-10).
@@ -122,21 +154,31 @@ export async function apply(ctx, config = {}) {
     const cfg = loadPluginConfig(resolveConfigPath(row.configPath));
     // port:0 listens on an ephemeral port the baseURL override cannot know: the plugin would be green but bypassed (P2-14).
     if (cfg.port === 0) throw new Error('llm-guard: config port 0 is not supported by the plugin; the baseURL override needs a fixed port - set port in config.json');
-    const health = await probeGuardWithRetry(cfg.port);
-    if (health?.foreign) {
+    const tokenFile = resolveTokenFile();
+    let token = readToken(tokenFile);
+    if (!token) logger.warn('no readable guard token file (%s); reuse of an already running guard is disabled because it cannot be authenticated', tokenFile);
+    const health = await probeGuardWithRetry(cfg.port, token);
+    if (health?.foreign === 'unauthenticated') {
+      // A valid marker without a valid proof is a foreign process, a port squatter, or a manual instance older than
+      // 2.2.0: reuse would be unauthenticated, so fail closed and let EADDRINUSE below surface the conflict.
+      logger.warn('port %d answers a valid llm-guard health but failed the challenge-response proof (foreign process, port squatter, or a manual instance older than 2.2.0); restart the manual instance on this build', cfg.port);
+    } else if (health?.foreign) {
       // An unrelated local service is not a guard; starting ours then fails closed on EADDRINUSE.
       logger.warn('port %d answers {ok:true} without a valid llm-guard health marker', cfg.port);
     } else if (health?.guard) {
-      return reuseGuard(health, cfg, logger);
+      return reuseGuard(health, cfg, logger, token);
     }
     let started;
     try {
-      started = await startServer(cfg);
+      started = await startServer(cfg, { tokenFile });
     } catch (e) {
       // Lost the bind race to a guard that appeared meanwhile: reusing it is safer than failing activation (P2-3).
       if (e?.code !== 'EADDRINUSE') throw e;
-      const late = await probeGuardWithRetry(cfg.port);
-      if (late?.guard) return reuseGuard(late, cfg, logger);
+      // Our own failed start may have created the token file before listen() failed: a harmless side effect, the
+      // late probe simply uses it (R4-REV-07).
+      token = readToken(tokenFile);
+      const late = await probeGuardWithRetry(cfg.port, token);
+      if (late?.guard) return reuseGuard(late, cfg, logger, token);
       throw e;
     }
     // A throwing log exporter must not orphan the listener: close it before rethrowing (P2-8).

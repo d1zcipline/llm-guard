@@ -39,9 +39,18 @@ const CF_RE = /\p{Cf}/u;
 const MAX_NORM_INPUT = 4 * 1024 * 1024;
 const MAX_NORM_CLEANED = 4 * 1024 * 1024;
 // Expansion chars (U+FDFA folds to 18 units) can blow the cleaned budget on a small body; such a
-// body is normalized per source chunk instead of falling back to a raw scan (RT2-02a).
+// body is normalized per source chunk instead of falling back to a raw scan (RT2-02a). Bodies over
+// MAX_NORM_INPUT with any non-ASCII take the same path: a raw scan would let a fullwidth/ZWSP/math
+// obfuscated secret through (R3-REV-11).
 const MAX_NORM_CHUNK = 128 * 1024;
 const NORM_CHUNK = 1 << 16;
+// Windows scan [core chunk + lookahead tail], so a rule token straddling the core boundary is seen
+// whole by one window; the next window starts at the boundary, so nothing is masked twice.
+const MAX_NORM_CARRY = 64 * 1024;
+// Degraded chunk masking needs only short lookahead: bounded rule spans are ≤512 chars (CONNSTRING),
+// phones ≤24; only oversized tokens on a forced boundary stay a documented residual. Kept small so
+// dense bodies pay only a few percent of extra scanning (4 KiB lookahead over a 64 KiB chunk).
+const MAX_CHUNK_CARRY = 4 * 1024;
 
 // PEM END search budget: a real key fits well under this; past it the unterminated tail is masked
 // entirely, so no key material leaks past a fixed window (R2-CORE-06).
@@ -240,8 +249,8 @@ function emailSpans(text, maxSpans = Infinity) {
 
 // One pass over the detection text: structural rules plus EMAIL windows. Values are not sliced here;
 // finishSpans materialises them from the original text so byte-exact round-trip is preserved.
-function rawSpans(detectText, cfg) {
-  const detected = privateKeySpans(detectText, MAX_SPANS);
+function rawSpans(detectText, cfg, includePem = true) {
+  const detected = includePem ? privateKeySpans(detectText, MAX_SPANS) : [];
   for (const r of RULES) {
     if (r.scan) continue;
     // The gate char is required by the pattern itself; without it the rule cannot match,
@@ -378,76 +387,95 @@ function vaultSpans(spans, text, vault, remaining) {
   for (const s of vault.exactSpans(text, remaining)) spans.push({ start: s.start, end: s.end, type: s.type, priority: 0 });
 }
 
-// Bodies over the cleaned budget are normalized per source chunk: the alternative (raw scan) would
-// silently skip unicode-obfuscated secrets in a ~250 KB body (RT2-02a). A token split by a chunk
-// boundary is the accepted residual of this fallback path.
+// Bodies over the whole-body normalization budget are normalized per source chunk: a raw scan would
+// silently skip unicode-obfuscated secrets (RT2-02a, R3-REV-11). PEM and vault values may contain
+// whitespace and straddle windows, so they are detected once over the body; rule spans are
+// whitespace-free, hence a window core ending at a newline can never cut one. The lookahead tail
+// covers tokens crossing a forced (no-newline) boundary, and spans starting past the core are left
+// to the next window, so every token is masked exactly once.
 function findSpansChunked(text, vault, cfg) {
   const spans = [];
   const phRanges = [];
-  let i = 0;
-  while (i < text.length) {
-    let end = Math.min(text.length, i + MAX_NORM_CHUNK);
-    if (end < text.length) {
-      const nl = text.lastIndexOf('\n', end);
-      if (nl > i + (MAX_NORM_CHUNK >> 1)) end = nl + 1;
+  for (const s of privateKeySpans(text, MAX_SPANS)) spans.push(s);
+  vaultSpans(spans, text, vault, MAX_SPANS - spans.length);
+  let start = 0;
+  while (start < text.length) {
+    let cut = Math.min(text.length, start + MAX_NORM_CHUNK);
+    if (cut < text.length) {
+      const nl = text.lastIndexOf('\n', cut);
+      if (nl > start + (MAX_NORM_CHUNK >> 1)) cut = nl + 1;
     }
-    const chunk = text.slice(i, end);
+    const windowEnd = Math.min(text.length, cut + MAX_NORM_CARRY);
+    const chunk = text.slice(start, windowEnd);
     const norm = normalizeForDetect(chunk);
     const detectText = norm ? norm.cleaned : chunk;
-    for (const s of rawSpans(detectText, cfg)) {
-      const start = (norm ? normSourceStart(norm.segs, s.start) : s.start) + i;
-      const endPos = (norm ? normSourceEnd(norm.segs, s.end - 1) : s.end) + i;
-      spans.push({ start, end: endPos, type: s.type, priority: s.priority });
+    for (const s of rawSpans(detectText, cfg, false)) {
+      const absStart = (norm ? normSourceStart(norm.segs, s.start) : s.start) + start;
+      if (absStart >= cut) continue; // this token starts in the lookahead tail: the next window owns it
+      const absEnd = (norm ? normSourceEnd(norm.segs, s.end - 1) : s.end) + start;
+      spans.push({ start: absStart, end: absEnd, type: s.type, priority: s.priority });
       if (spans.length > MAX_SPANS) throw new SpanLimitError('chunked scan');
     }
-    knownPlaceholderRanges(detectText, vault, norm ? norm.segs : null, i, phRanges);
-    vaultSpans(spans, chunk, vault, MAX_SPANS - spans.length);
-    if (spans.length > MAX_SPANS) throw new SpanLimitError('chunked scan');
-    i = end;
+    knownPlaceholderRanges(detectText, vault, norm ? norm.segs : null, start, phRanges);
+    start = cut;
   }
+  // Overlapping windows can report the same placeholder range twice; sorting keeps firstOverlap's
+  // contract (ranges ascending by start).
+  phRanges.sort((a, b) => a.start - b.start);
   return finishSpans(spans, text, vault, cfg, phRanges);
 }
 
 export function findSpans(text, vault, cfg) {
   const spans = [];
   const phRanges = [];
-  if (text.length > MAX_NORM_INPUT || !NORM_TRIGGER.test(text)) {
+  // ASCII cannot be NFKC-obfuscated, so arbitrarily large plain bodies keep the cheap raw scan.
+  if (!NORM_TRIGGER.test(text)) {
     for (const s of rawSpans(text, cfg)) spans.push(s);
     knownPlaceholderRanges(text, vault, null, 0, phRanges);
     vaultSpans(spans, text, vault, MAX_SPANS - spans.length);
     return finishSpans(spans, text, vault, cfg, phRanges);
   }
-  const norm = normalizeForDetect(text);
-  if (norm === null) return findSpansChunked(text, vault, cfg);
-  for (const s of rawSpans(norm.cleaned, cfg)) {
-    spans.push({
-      start: normSourceStart(norm.segs, s.start),
-      end: normSourceEnd(norm.segs, s.end - 1),
-      type: s.type,
-      priority: s.priority,
-    });
+  if (text.length <= MAX_NORM_INPUT) {
+    const norm = normalizeForDetect(text);
+    if (norm !== null) {
+      for (const s of rawSpans(norm.cleaned, cfg)) {
+        spans.push({
+          start: normSourceStart(norm.segs, s.start),
+          end: normSourceEnd(norm.segs, s.end - 1),
+          type: s.type,
+          priority: s.priority,
+        });
+      }
+      knownPlaceholderRanges(norm.cleaned, vault, norm.segs, 0, phRanges);
+      vaultSpans(spans, text, vault, MAX_SPANS - spans.length);
+      return finishSpans(spans, text, vault, cfg, phRanges);
+    }
   }
-  knownPlaceholderRanges(norm.cleaned, vault, norm.segs, 0, phRanges);
-  vaultSpans(spans, text, vault, MAX_SPANS - spans.length);
-  return finishSpans(spans, text, vault, cfg, phRanges);
+  return findSpansChunked(text, vault, cfg);
 }
 
 // A registered value is what restore returns; masking one huge token in bounded pieces keeps the
 // vault and the output proportional to the body even for a 32 MB single-token leaf (R2-CORE-05/06).
+function spanPlaceholders(text, span, vault, detections) {
+  let out = '';
+  for (let pos = span.start; pos < span.end; pos += MAX_SPAN_CHUNK) {
+    const end = Math.min(pos + MAX_SPAN_CHUNK, span.end);
+    const ph = vault.register(text.slice(pos, end), span.type, end - pos < MIN_GLOBAL_SECRET_LEN);
+    if (!ph) throw new Error('secret placeholder registration failed');
+    out += ph;
+    detections?.push({ type: span.type, id: ph });
+  }
+  // no END inside the PEM budget: the audit needs to see that the masking was open-ended (R2-CORE-06)
+  if (span.unterminated) detections?.push({ type: 'PRIVATE_KEY_UNTERMINATED' });
+  return out;
+}
+
 function applySpans(text, spans, vault, detections) {
   if (!spans.length) return text;
   let out = '', last = 0;
   for (const s of spans) {
-    for (let pos = s.start; pos < s.end; pos += MAX_SPAN_CHUNK) {
-      const end = Math.min(pos + MAX_SPAN_CHUNK, s.end);
-      const ph = vault.register(text.slice(pos, end), s.type, end - pos < MIN_GLOBAL_SECRET_LEN);
-      if (!ph) throw new Error('secret placeholder registration failed');
-      out += text.slice(last, pos) + ph;
-      last = end;
-      detections?.push({ type: s.type, id: ph });
-    }
-    // no END inside the PEM budget: the audit needs to see that the masking was open-ended (R2-CORE-06)
-    if (s.unterminated) detections?.push({ type: 'PRIVATE_KEY_UNTERMINATED' });
+    out += text.slice(last, s.start) + spanPlaceholders(text, s, vault, detections);
+    last = s.end;
   }
   out += text.slice(last);
   return out;
@@ -458,18 +486,29 @@ function applySpans(text, spans, vault, detections) {
 // whitespace boundary, where no rule span starts or ends except inside a phone number.
 function maskChunked(text, vault, cfg, detections) {
   let out = '';
-  let i = 0;
-  while (i < text.length) {
-    let end = Math.min(text.length, i + MAX_CHUNK);
-    if (end < text.length) {
-      for (let j = end; j > i + MAX_CHUNK * 3 / 4; j--) {
+  let start = 0;
+  while (start < text.length) {
+    let cut = Math.min(text.length, start + MAX_CHUNK);
+    if (cut < text.length) {
+      for (let j = cut; j > start + MAX_CHUNK * 3 / 4; j--) {
         const c = text.charCodeAt(j);
-        if (c === 32 || c === 10 || c === 9 || c === 13) { end = j + 1; break; }
+        if (c === 32 || c === 10 || c === 9 || c === 13) { cut = j + 1; break; }
       }
     }
-    const chunk = text.slice(i, end);
-    out += applySpans(chunk, findSpans(chunk, vault, cfg), vault, detections);
-    i = end;
+    // Scan past the cut: a phone or token straddling a forced/whitespace boundary is seen whole here,
+    // while spans starting at/after the cut are left to the next window so nothing is masked twice.
+    const windowEnd = Math.min(text.length, cut + MAX_CHUNK_CARRY);
+    const windowText = text.slice(start, windowEnd);
+    const spans = findSpans(windowText, vault, cfg);
+    let last = 0;
+    for (const s of spans) {
+      if (s.start >= cut - start) break;
+      out += windowText.slice(last, s.start) + spanPlaceholders(windowText, s, vault, detections);
+      last = s.end;
+    }
+    const next = Math.max(cut - start, last);
+    out += text.slice(start + last, start + next);
+    start += next;
   }
   return out;
 }
@@ -525,6 +564,7 @@ function maskDenseText(text, vault, cfg, detections) {
 
 export function maskText(text, vault, cfg, detections) {
   const evictedBefore = vault.evictions || 0;
+  const coldDroppedBefore = vault.coldEvictions || 0;
   let out;
   try {
     out = applySpans(text, findSpans(text, vault, cfg), vault, detections);
@@ -532,9 +572,12 @@ export function maskText(text, vault, cfg, detections) {
     if (!(e instanceof SpanLimitError)) throw e;
     out = maskDenseText(text, vault, cfg, detections);
   }
-  // audit-warning: LRU eviction means some emitted placeholders may no longer restore (LIVE-1)
+  // VAULT_EVICT is a demotion: the value left the matcher but its placeholder still restores from the
+  // cold store. VAULT_COLD_DROP means the cold cap forced an honest loss of restore (LIVE-1, R3-REV-09).
   const evicted = (vault.evictions || 0) - evictedBefore;
   if (detections && evicted > 0) detections.push({ type: 'VAULT_EVICT', evicted });
+  const coldDropped = (vault.coldEvictions || 0) - coldDroppedBefore;
+  if (detections && coldDropped > 0) detections.push({ type: 'VAULT_COLD_DROP', dropped: coldDropped });
   return out;
 }
 

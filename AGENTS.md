@@ -9,11 +9,11 @@
 
 ## Как проверить свою работу
 - Быстрая петля: `make quick` — юнит-тесты детекта/mask/sse, < 1 с.
-- Полная проверка: `make test` — все 242 теста, включая интеграцию с mock-upstream, regression и DSH-плагин.
+- Полная проверка: `make test` — все 272 теста, включая интеграцию с mock-upstream, regression и DSH-плагин.
 - Задача сделана, когда `make test` возвращает 0. Живое поведение подтверждается canary-задачей: `commands/canary-run.md`.
 
 ## Ограничения (проверяемые)
-- Нельзя логировать значения секретов и auth-заголовки: `audit.jsonl` — только типы/счётчики/placeholder-id.
+- Нельзя логировать значения секретов и auth-заголовки: `audit.jsonl` — только типы/счётчики/placeholder-id. `.guard-token` — runtime-credential (64 hex, 0600, в `.gitignore`, не публикуется в npm): не коммитить, не логировать, не печатать, не передавать по сети — аутентификация health только challenge-response (`x-guard-challenge` → `authProof=HMAC(token, nonce)`).
 - Нельзя отключать, помечать skip или удалять существующие тесты.
 - Нельзя добавлять зависимости (zero-dep) без ADR в `docs/`.
 - Значения в `tool_calls.arguments` / `input_json_delta` вставляются JSON-экранированными; в content — сырым. Ломать JSON tool-call запрещено.

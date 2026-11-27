@@ -1,13 +1,14 @@
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadConfig, normalizeConfig, isLoopbackHostname } from './config.js';
+import { loadConfig, normalizeConfig, isLoopbackHostname, guardTokenPath, readGuardToken, guardAuthProof } from './config.js';
 import { Vault } from './vault.js';
 import { maskOpenAIRequest, maskAnthropicRequest, restoreOpenAIResponse, restoreAnthropicResponse } from './mask.js';
 import { restoreText } from './detect.js';
 import { SseRewriter } from './sse.js';
 import { Audit } from './audit.js';
-import { readFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 const pkg = JSON.parse(readFileSync(new URL('../' + String.fromCharCode(112,97,99,107,97,103,101) + '.json', import.meta.url), 'utf8'));
 
 const HOP = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'accept-encoding', 'expect']);
@@ -19,6 +20,8 @@ const ALLOW_PREFIX = ['anthropic-'];
 const ENCODED_SEPARATOR_RE = /%(?:2f|5c|2e)/i;
 // The files passthrough fronts the Files API only: one id segment plus the optional /content download.
 const FILES_PATH_RE = /^\/v1\/files\/[A-Za-z0-9][A-Za-z0-9._~-]*(?:\/content)?$/;
+// A2 challenge: a fresh nonce (hex, <=64 chars) scopes the HMAC proof to this single probe.
+const GUARD_CHALLENGE_RE = /^[0-9a-f]{1,64}$/i;
 
 // DNS-rebinding: a foreign page can resolve its own name to 127.0.0.1, so Host/Origin must name loopback as well.
 function loopbackValue(value) {
@@ -107,6 +110,58 @@ function json(res, status, obj, extraHeaders = {}) {
   res.end(b);
 }
 
+const sleepSync = ms => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no SharedArrayBuffer: retry without a pause */ } };
+
+// The token lets the plugin verify that this instance is the guard it just started; it is never logged or returned.
+function ensureGuardToken(file) {
+  try {
+    const token = randomBytes(32).toString('hex');
+    // 'wx' is atomic: a parallel start loses with EEXIST and re-reads the winner's token (round-4 contract A).
+    writeFileSync(file, token + '\n', { mode: 0o600, flag: 'wx' });
+    chmodSync(file, 0o600); // umask could have left the credential file wider
+    return token;
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+  }
+  // The winner may have created the file but not finished writing it yet; a bounded retry closes that window.
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const token = readGuardToken(file);
+    if (token) {
+      // A pre-created or restored-from-backup file must not stay world-readable even though it is accepted as-is (R4-REV-02).
+      chmodSync(file, 0o600);
+      return token;
+    }
+    sleepSync(2);
+  }
+  throw new Error('guard token file is unreadable or malformed: ' + file);
+}
+
+const MARKER_TYPES = new Set(['DETECT_LIMIT', 'VAULT_EVICT', 'VAULT_COLD_DROP', 'PRIVATE_KEY_UNTERMINATED']);
+const MARKER_COUNTER_FIELDS = new Set(['count', 'evicted', 'dropped', 'degraded']);
+
+// Detector markers carry counters (evicted/dropped/count/degraded), never values: audit must show the scale of a
+// degraded or evicted request without ever writing a secret (R4-REV-04). Span entries ({type, id}) are not markers.
+function isMarker(d) {
+  if (!d || typeof d !== 'object') return false;
+  if (MARKER_TYPES.has(d.type)) return true;
+  for (const k of MARKER_COUNTER_FIELDS) if (k in d) return true;
+  return false;
+}
+function markerSummaries(det) {
+  const byType = new Map();
+  for (const d of det) {
+    if (!isMarker(d)) continue;
+    const m = byType.get(d.type) ?? { type: d.type };
+    for (const [k, v] of Object.entries(d)) {
+      if (k === 'type') continue;
+      if (typeof v === 'number') m[k] = (m[k] ?? 0) + v;
+      else if (typeof v === 'boolean') m[k] = m[k] === true || v;
+    }
+    byType.set(d.type, m);
+  }
+  return [...byType.values()];
+}
+
 // A slow client must pause the upstream read: otherwise a fast provider buffers the whole SSE stream in memory.
 // The wait is bounded: a client that stopped reading must not pin a concurrency slot forever (R3-REV-04).
 function writeFrame(res, data, { signal, stallMs } = {}) {
@@ -139,6 +194,8 @@ function writeFrame(res, data, { signal, stallMs } = {}) {
 
 export async function startServer(cfg, opts = {}) {
   cfg = normalizeConfig(cfg);
+  // A forged local health cannot mimic this instance without the 0600 token file (P2-4).
+  const guardToken = ensureGuardToken(opts.tokenFile ?? guardTokenPath);
   const vault = opts.vault ?? new Vault();
   const audit = opts.audit ?? new Audit(cfg.auditFile);
   // A disk-full audit write must not take down a hot reponse or a 413
@@ -168,7 +225,10 @@ export async function startServer(cfg, opts = {}) {
     }
     // audit mode must not touch the traffic: forward the client bytes instead of a JSON re-serialization
     const forwardBody = cfg.mode === 'mask' ? JSON.stringify(masked) : bodyBuf;
-    safeLog({ dir: 'req', route: protocol, mode: cfg.mode, detections: det.length, types: [...new Set(det.map(d => d.type))] });
+    const reqLog = { dir: 'req', route: protocol, mode: cfg.mode, detections: det.length, types: [...new Set(det.map(d => d.type))] };
+    const markers = markerSummaries(det);
+    if (markers.length) reqLog.markers = markers;
+    safeLog(reqLog);
     const upstreamBase = protocol === 'openai' ? cfg.upstreams.openai.baseURL : cfg.upstreams.anthropic.baseURL;
     const upstreamPath = protocol === 'openai' ? '/chat/completions' : '/v1/messages';
     const headers = fwdHeaders(req);
@@ -316,7 +376,13 @@ export async function startServer(cfg, opts = {}) {
         safeLog({ dir: 'req', rejected: 400 });
         return json(res, 400, { error: { message: 'encoded path not allowed by guard' } });
       }
-      if (req.method === 'GET' && p === '/') return json(res, 200, { ok: true, guard: 'llm-guard', version: pkg.version, mode: cfg.mode });
+      if (req.method === 'GET' && p === '/') {
+        const body = { ok: true, guard: 'llm-guard', version: pkg.version, mode: cfg.mode };
+        // A2 challenge-response: the caller proves it read the same token file; only the HMAC proof is returned.
+        const challenge = req.headers['x-guard-challenge'];
+        if (typeof challenge === 'string' && GUARD_CHALLENGE_RE.test(challenge)) body.authProof = guardAuthProof(guardToken, challenge);
+        return json(res, 200, body);
+      }
       if (req.method === 'GET' && p === '/v1/models') {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), cfg.upstreamTimeoutMs);

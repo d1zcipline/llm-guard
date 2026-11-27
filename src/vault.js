@@ -10,12 +10,18 @@ export const MIN_GLOBAL_SECRET_LEN = 8;
 // Explicit secretFiles entries are operator-declared secrets, not common substrings sniffed from
 // traffic: they keep the round-1 floor of 6 so a 6-7 char password from a file stays protected.
 export const MIN_SECRET_FILE_LEN = 6;
-// The vault is process-global and used to grow without bound: a single request can inflate it with
-// thousands of common substrings, and every inflation also makes later automaton rebuilds cheaper to
-// trigger for an attacker (LIVE-1, R2-CORE-02). LRU eviction bounds memory; an evicted placeholder
-// stops restoring - that trade-off is documented in docs/security.md.
+// The hot vault (global matcher + AC index) is process-global and used to grow without bound: a single
+// request can inflate it with thousands of common substrings, and every inflation makes later automaton
+// rebuilds cheaper to trigger for an attacker (LIVE-1, R2-CORE-02). Over the cap a value is demoted to
+// the cold store instead of being dropped: it stops matching (no global pollution) but its placeholder
+// still restores, so one huge request no longer loses restore for earlier values (R3-REV-09).
 export const MAX_VAULT_ENTRIES = 10000;
 export const MAX_VAULT_CHARS = 8 * 1024 * 1024;
+// Cold restore-only store: bounded so a session cannot grow it forever. 200k entries cover the
+// worst single-body case review measured (120k unique secrets in one request) with headroom;
+// 64 MiB caps the cold value bytes independently (values can be up to 512 KiB each).
+export const MAX_COLD_ENTRIES = 200000;
+export const MAX_COLD_CHARS = 64 * 1024 * 1024;
 // A single span value longer than this is never registered whole: detect.js masks long tokens in
 // bounded pieces, so the vault never holds a multi-megabyte value (R2-CORE-05/06).
 export const MAX_VAULT_VALUE_LEN = 512 * 1024;
@@ -68,21 +74,36 @@ function buildAutomaton(values) {
 }
 
 export class Vault {
-  constructor() {
+  // Cold caps are overridable in tests only: production always uses the exported constants.
+  constructor({ maxColdEntries = MAX_COLD_ENTRIES, maxColdChars = MAX_COLD_CHARS } = {}) {
+    this._maxColdEntries = maxColdEntries;
+    this._maxColdChars = maxColdChars;
     this.byPlaceholder = new Map();
     this.byValue = new Map();
     this.loadWarnings = [];
     this.runtimeWarnings = [];
     this.evictions = 0;
+    this.coldEvictions = 0;
     this._ac = null;
     this._acValues = 0;
     this._acChars = 0;
     this._delta = [];
     this._inline = new Set();
-    this._valueChars = 0;
     this._evictedPending = 0;
+    // Pinned values (explicit secretFiles) are never demoted: an operator-declared secret must keep
+    // matching, otherwise a traffic flood could silently stop masking it upstream (R4-REV-01).
+    this._pinned = new Set();
+    this._unpinned = new Map(); // value -> ph, LRU order of demotable hot values
+    this._unpinnedChars = 0;
+    this._pinnedChars = 0;
+    this._cold = new Map(); // ph -> value length; insertion order is the cold LRU order
+    this._coldByValue = new Map(); // value -> ph, so a re-detected value is promoted instead of duplicated
+    this._coldChars = 0;
   }
   get size() { return this.byValue.size; }
+  get coldSize() { return this._cold.size; }
+  get coldChars() { return this._coldChars; }
+  get pinnedSize() { return this._pinned.size; }
   // Random ids leave no value fingerprint across restarts; stability within one vault comes
   // from byValue dedup. Overridable seam so tests can force the collision ladder deterministically.
   _newId(len) { return randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len); }
@@ -92,48 +113,123 @@ export class Vault {
     if (ph === undefined) return;
     this.byValue.delete(value);
     this.byValue.set(value, ph);
+    if (this._unpinned.has(value)) {
+      this._unpinned.delete(value);
+      this._unpinned.set(value, ph);
+    }
+  }
+  _pin(value, type) {
+    // A later explicit registration (secretFiles seam) pins a value that was sniffed before.
+    const ph = this.byValue.get(value);
+    if (ph === undefined || this._pinned.has(value)) return;
+    this._unpinned.delete(value);
+    this._unpinnedChars -= value.length;
+    this._inline.delete(value);
+    this._pinned.add(value);
+    this._pinnedChars += value.length;
+    this._delta.push(value);
+    this._evictedPending += 1;
+  }
+  // Demotion keeps the placeholder (restore/known-placeholder clip/id collisions still work) while
+  // dropping the value from the matcher: byValue, the delta scan and the AC index only ever see hot
+  // values, so a demoted value cannot poison unrelated text (LIVE-1).
+  _demote(value, ph) {
+    this.byValue.delete(value);
+    this._inline.delete(value);
+    this._unpinned.delete(value);
+    this._unpinnedChars -= value.length;
+    const entry = this.byPlaceholder.get(ph);
+    if (entry) entry.cold = true;
+    this._coldByValue.set(value, ph);
+    this._cold.set(ph, value.length);
+    this._coldChars += value.length;
+    this.evictions++;
+  }
+  _touchCold(ph) {
+    const len = this._cold.get(ph);
+    if (len === undefined) return;
+    this._cold.delete(ph);
+    this._cold.set(ph, len);
   }
   _evict() {
     let evicted = 0;
-    while (this.byValue.size > MAX_VAULT_ENTRIES || this._valueChars > MAX_VAULT_CHARS) {
-      const first = this.byValue.keys().next();
+    // Pinned values are exempt from demotion: the cap applies to the demotable (sniffed) part, so
+    // operator-declared secrets keep masking no matter how much unique traffic passes through.
+    // Pinned size is bounded by the operator's secretFiles config, not by traffic.
+    while (this._unpinned.size > MAX_VAULT_ENTRIES || this._unpinnedChars > MAX_VAULT_CHARS) {
+      const first = this._unpinned.keys().next();
       if (first.done) break;
       const value = first.value;
-      const ph = this.byValue.get(value);
-      this.byValue.delete(value);
-      this.byPlaceholder.delete(ph);
-      this._inline.delete(value);
-      this._valueChars -= value.length;
+      this._demote(value, this._unpinned.get(value));
       evicted++;
-      this.evictions++;
     }
-    if (!evicted) return;
-    // Rebuilding the automaton right here would let every registration past the cap pay a rebuild
-    // (and a request could pay thousands of them); stale entries are skipped by exactSpans instead,
-    // and the rebuild happens lazily once enough values went away.
-    this._evictedPending += evicted;
-    if (this.runtimeWarnings.length < 100) this.runtimeWarnings.push({ reason: 'vault-capacity', evicted, size: this.byValue.size });
+    if (evicted) {
+      // Rebuilding the automaton right here would let every registration past the cap pay a rebuild
+      // (and a request could pay thousands of them); stale entries are skipped by exactSpans instead,
+      // and the rebuild happens lazily once enough values went away.
+      this._evictedPending += evicted;
+      if (this.runtimeWarnings.length < 100) this.runtimeWarnings.push({ reason: 'vault-capacity', evicted, size: this.byValue.size, cold: this._cold.size });
+    }
+    // The cold store is bounded too: past its cap the oldest placeholder really is lost, which the
+    // audit sees as VAULT_COLD_DROP (only counts are ever recorded).
+    let dropped = 0;
+    while (this._cold.size > this._maxColdEntries || this._coldChars > this._maxColdChars) {
+      const first = this._cold.keys().next();
+      if (first.done) break;
+      const ph = first.value;
+      const len = this._cold.get(ph);
+      const entry = this.byPlaceholder.get(ph);
+      this._cold.delete(ph);
+      if (entry) { this.byPlaceholder.delete(ph); this._coldByValue.delete(entry.value); }
+      this._coldChars -= len;
+      this.coldEvictions++;
+      dropped++;
+    }
+    if (dropped && this.runtimeWarnings.length < 100) this.runtimeWarnings.push({ reason: 'vault-cold-capacity', dropped, cold: this._cold.size });
   }
-  register(value, type, inline = false) {
+  register(value, type, inline = false, pinned = false) {
     if (typeof value !== 'string' || value.length < 1) return null;
     if (value.length > MAX_VAULT_VALUE_LEN) return null;
+    // Explicit secretFiles entries arrive as SECRET and stay pinned; everything sniffed from traffic
+    // is demotable (restore survives, global matching does not).
+    const pin = pinned || type === 'SECRET';
     const existing = this.byValue.get(value);
     if (existing) {
       this._touch(value);
+      if (pin) this._pin(value, type);
       // promotion from inline to global: the value was sniffed in-context before, so add it to the delta scan.
       if (!inline && this._inline.delete(value)) this._delta.push(value);
       return existing;
+    }
+    // A demoted value re-detected in traffic goes back to hot under its old placeholder instead of
+    // stacking a duplicate id and an extra cold record.
+    const coldPh = this._coldByValue.get(value);
+    if (coldPh !== undefined) {
+      const len = this._cold.get(coldPh) ?? value.length;
+      this._cold.delete(coldPh);
+      this._coldChars -= len;
+      this._coldByValue.delete(value);
+      const entry = this.byPlaceholder.get(coldPh);
+      if (entry) entry.cold = false;
+      this.byValue.set(value, coldPh);
+      if (pin) { this._pinned.add(value); this._pinnedChars += value.length; }
+      else { this._unpinned.set(value, coldPh); this._unpinnedChars += value.length; }
+      if (inline) this._inline.add(value);
+      else this._delta.push(value);
+      if (this._unpinned.size > MAX_VAULT_ENTRIES || this._unpinnedChars > MAX_VAULT_CHARS) this._evict();
+      return coldPh;
     }
     for (const len of ID_LENGTHS) {
       const ph = `[[GUARD_${type}_${this._newId(len)}]]`;
       if (this.byPlaceholder.has(ph)) continue; // occupied by another value: longer id, fresh randomness
       this.byValue.set(value, ph);
       this.byPlaceholder.set(ph, { value, type });
-      this._valueChars += value.length;
+      if (pin) { this._pinned.add(value); this._pinnedChars += value.length; }
+      else { this._unpinned.set(value, ph); this._unpinnedChars += value.length; }
       // Short sniffed secrets stay out of the global matcher: masking every occurrence of one character would poison unrelated text (A-1).
       if (inline) this._inline.add(value);
       else this._delta.push(value);
-      if (this.byValue.size > MAX_VAULT_ENTRIES || this._valueChars > MAX_VAULT_CHARS) this._evict();
+      if (this._unpinned.size > MAX_VAULT_ENTRIES || this._unpinnedChars > MAX_VAULT_CHARS) this._evict();
       return ph;
     }
     return null; // every id length collides with another value: skip rather than overwrite
@@ -141,7 +237,8 @@ export class Vault {
   restore(ph) {
     const entry = this.byPlaceholder.get(ph);
     if (entry === undefined) return undefined;
-    this._touch(entry.value);
+    if (entry.cold) this._touchCold(ph);
+    else this._touch(entry.value);
     return entry.value;
   }
   exactSpans(text, maxSpans = Infinity) {
@@ -223,7 +320,7 @@ export class Vault {
         if (value.length < MIN_SECRET_FILE_LEN) { skippedShort++; continue; }
         if (value.length > MAX_VAULT_VALUE_LEN) { skippedLong++; continue; }
         if (this.byValue.has(value)) continue;
-        this.register(value, 'SECRET');
+        this.register(value, 'SECRET', false, true);
         n++;
       }
       // Counts only, never values: previously a short or comment-suffixed line was dropped without any signal (B-2).

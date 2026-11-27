@@ -1,10 +1,28 @@
 import { readFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { RULES } from './rules.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const projectRoot = path.resolve(here, '..');
+
+// Runtime credential shared with the DSH plugin; never committed (see .gitignore).
+export const guardTokenPath = path.join(projectRoot, '.guard-token');
+const GUARD_TOKEN_RE = /^[0-9a-f]{64}$/;
+
+// A helper for index.js: the plugin must reuse only a guard that proves it owns this token file.
+export function readGuardToken(file = guardTokenPath) {
+  try {
+    const token = readFileSync(file, 'utf8').trim();
+    return GUARD_TOKEN_RE.test(token) ? token : null;
+  } catch { return null; }
+}
+
+// Challenge-response proof (A2): a process squatting on the port sees the nonce but cannot compute this without the token.
+export function guardAuthProof(token, challenge) {
+  return createHmac('sha256', token).update(challenge).digest('hex');
+}
 
 const BLOCK_TYPES = new Set([ ...RULES.map(r => r.type), 'PRIVATE_KEY', 'ENTROPY', 'SECRET' ]);
 
