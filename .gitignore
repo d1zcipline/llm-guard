@@ -1,4 +1,5 @@
 test/.tmp/
+node_modules/
 audit.jsonl
 .DS_Store
 config.json

@@ -22,6 +22,9 @@
     "README.md",
     "CHANGELOG.md"
   ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.0-alpha.1"
+  },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "engines": { "dsh": "^0.2.3-alpha.2" },
   "scripts": {

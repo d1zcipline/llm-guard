@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import z from '@deepseek-ai/schemastery';
 import { loadConfig, guardTokenPath, readGuardToken, guardAuthProof } from './src/config.js';
 import { routeSummary, applyOverrides, removeOverrides } from './src/overrides.js';
 export { routeSummary, overridePlan } from './src/overrides.js';
@@ -10,6 +11,9 @@ import { startServer } from './src/server.js';
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const ownVersion = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')).version;
 
+// configPath is volatile so the DSH settings form edits it in place; the proxy picks the new value up on next activation.
+export const Config = z.object({ configPath: z.string().volatile() });
+
 const PROBE_ATTEMPTS = 3;
 const PROBE_BACKOFF_MS = 40;
 const WATCHDOG_INTERVAL_MS = 30000;
@@ -17,6 +21,12 @@ const WATCHDOG_INTERVAL_MS = 30000;
 // A relative configPath must not silently follow the DSH process cwd.
 function resolveConfigPath(configPath) {
   return configPath ? path.resolve(packageDir, configPath) : undefined;
+}
+
+// Volatile Config fields arrive as references (.get()); plain row configs (tests, older loaders) stay plain values.
+export function configPathOf(config) {
+  const v = config?.configPath;
+  return v && typeof v.get === 'function' ? v.get() : v;
 }
 
 // JSON.parse quotes the first bytes of its input in the error message; on a mistyped configPath that is a secret
@@ -105,7 +115,7 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args) {
-      const cfgPath = args.configPath ?? configPath;
+      const cfgPath = args.configPath ?? (typeof configPath === 'function' ? configPath() : configPath);
       if (args.action === 'init-config') {
         const res = initConfig(cfgPath);
         return { ...res, nextSteps: res.created
@@ -254,7 +264,7 @@ export async function apply(ctx, config = {}) {
   const logger = ctx.logger('llm-guard');
   const row = rowConfig(config, logger);
   await ctx.effect(async () => {
-    const cfg = loadPluginConfig(resolveConfigPath(row.configPath));
+    const cfg = loadPluginConfig(resolveConfigPath(configPathOf(row)));
     // port:0 listens on an ephemeral port the baseURL override cannot know: the plugin would be green but bypassed (P2-14).
     if (cfg.port === 0) throw new Error('llm-guard: config port 0 is not supported by the plugin; the baseURL override needs a fixed port - set port in config.json');
     const tokenFile = resolveTokenFile();
@@ -318,7 +328,7 @@ export async function apply(ctx, config = {}) {
     const tools = ctx.get('tools');
     if (tools) {
       disposers.push(tools.register(guardToolDefinition({
-        configPath: row.configPath,
+        configPath: () => configPathOf(row),
         readConfigs: () => readRowConfigs(ctx),
         tokenFile: resolveTokenFile(),
         getEditor: () => ctx.get('configEditor'),

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition } from '../index.js';
+import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition, Config, configPathOf } from '../index.js';
 import { overridePlan, applyOverrides, removeOverrides } from '../src/overrides.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -324,6 +324,35 @@ test('a rejected edit surfaces and leaves a restore path in the state', async ()
   await assert.rejects(applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile }), /higher layer/);
   assert.ok(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['llm-deepseek']);
   fs.rmSync(stateFile, { force: true });
+});
+
+test('Config parses configPath into a volatile reference', () => {
+  const parsed = Config({ configPath: '/tmp/x.json' });
+  assert.equal(typeof parsed.configPath.get, 'function');
+  assert.equal(parsed.configPath.get(), '/tmp/x.json');
+  assert.equal(configPathOf(parsed), '/tmp/x.json');
+  assert.equal(configPathOf({ configPath: '/plain.json' }), '/plain.json');
+  assert.equal(configPathOf({}), undefined);
+  assert.equal(configPathOf(null), undefined);
+});
+
+test('apply accepts a volatile configPath reference', async () => {
+  fs.writeFileSync(tokenFile, 'e'.repeat(64) + '\n', { mode: 0o600 });
+  const port = await freePort();
+  const file = writeOpsConfig('volatile-ref.json', port);
+  const ctx = fakeCtx();
+  await apply(ctx, { configPath: { get: () => file } });
+  const h = await (await fetch(`http://127.0.0.1:${port}/`)).json();
+  assert.equal(h.ok, true);
+  await ctx.dispose();
+});
+
+test('llm_guard tool reads configPath through a getter', async () => {
+  const file = writeOpsConfig('getter-cfg.json', 8787);
+  const tool = guardToolDefinition({ configPath: () => file, readConfigs: () => null, tokenFile });
+  const res = await tool.execute({ action: 'status' });
+  assert.equal(res.port, 8787);
+  assert.equal(res.configError, null);
 });
 
 test('llm_guard tool: override actions need an editor and report its errors', async () => {
