@@ -1,6 +1,6 @@
 {
   "name": "llm-guard",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -28,7 +28,9 @@
     "@deepseek-ai/schemastery": "~3.20.0-alpha.1"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "inject": [
@@ -38,7 +40,9 @@
       ]
     }
   },
-  "engines": { "dsh": "^0.2.3-alpha.2" },
+  "engines": {
+    "dsh": "^0.2.3-alpha.2"
+  },
   "scripts": {
     "start": "node src/server.js",
     "test": "node --test test/"

@@ -3,6 +3,30 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [2.3.0] — 2026-11-28
+Интеграция в DSH: понятная установка и настройка для пользователя и агента. Приёмка — `make test`: **298/298 pass, 0 fail, 0 skip**; живой canary на обоих протоколах.
+
+### Added
+- **Инструмент агента `llm_guard`** (plain ToolDefinition, raw JSON Schema): `status` (health + какие маршруты смотрят на прокси), `doctor` (находки с рецептами: fail-closed, unprotected, audit-mode, mode-mismatch, foreign-port, config), `init-config` (создать config.json из example, без перезаписи), `apply-overrides` / `remove-overrides` (правка baseURL строк `llm-deepseek`/`llm-pi-ai.providers.<id>` через `configEditor`, прежние значения — в `.guard-overrides.json` для отката; вызывается только по явной просьбе пользователя).
+- **Skill `llm-guard-setup`** (встроенный, `ctx.skills.register`): процедура установки/настройки/проверки, ограничения и критерии приёмки; тело — `docs/skill-setup.md`.
+- **Страница настроек в DSH** (`settings.section` + keyed `plugins.row.config`): локализованная инструкция (en/ru), предупреждения fail-closed/vault/best-effort, форма `configPath` через `configForms` (volatile-поле Config).
+- **Config-схема**: `configPath` как volatile-поле (правка в UI на месте, применяется при следующей активации плагина); ADR — `docs/adr-config-schema.md` (зависимость `@deepseek-ai/schemastery`).
+- **Метаданные бандла**: переписан `meta.description` (сценарий из 4 шагов с точными ярлыками UI), `meta.detail` + text-free `docs/preview.svg` (DETAIL.md/DETAIL.ru.md), README «DSH-плагин — пошагово».
+- Документация: раздел «Инструмент агента и skill», `docs/skill-setup.md`, ADR Config-схемы, статус в `llm-guard-dsh-integration-plan.md`.
+
+### Changed
+- Ошибка отсутствующего config.json: вместо сырого ENOENT — путь и рецепт (скопировать `config.example.json` в `config.json` или задать `configPath`); `initConfig` создаёт файл атомарно (`wx`, 0600) и никогда не перезаписывает.
+- `routeSummary`/`overridePlan` вынесены в `src/overrides.js`; `guardStatus`/`doctorFindings` — чистые операции, общие для инструмента и UI.
+- Версия 2.3.0 (semver; health `version`).
+
+### Fixed
+- Кнопка «Save» на странице настроек читаема в тёмной теме (пара токенов bg-layer-3/label-primary вместо white-on-white).
+- Skill-регистрация несёт `source` (требуется load-time валидацией реестра).
+- Форма: методы `configForms` вызываются с привязкой контекста (`useSyncExternalStore`), `useEffect` импортируется; feedback получил `role=status`.
+
+### Tests
+- +26 тестов (272 → 298): `test/plugin-ops.test.js` — initConfig, ENOENT-рецепт, routeSummary, doctorFindings (все кейсы), guardStatus (живой fake-health и мёртвый порт), инструмент (init/status/doctor/ошибки редактора/override-план с mock-редактором: сохранение полей, идемпотентность, restore, снятие невладеемого ключа, отказ edit с сохранённым путём отката), Config/volatile configPath, регистрация skill+tool и снятие при dispose.
+
 ## [2.2.0] — 2026-11-27
 Раунд 4: закрытие документированных остатков после ремедиации 2.1.0 и независимого ревью. Приёмка — полный `make test` оркестратора: **272/272 pass, 0 fail, 0 skip**.
 
