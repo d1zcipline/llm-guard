@@ -60,8 +60,9 @@ window.__ModuleLoader__.load({
 .lg-cap { color: var(--dsw-alias-label-caption); font-size: 12px; }
 .lg-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .lg-input { flex: 1; min-width: 200px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; color: var(--dsw-alias-label-primary); padding: 6px 10px; font-size: 13px; }
-.lg-btn { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-on-color); border: none; border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
-.lg-btn:hover { background: var(--dsw-alias-button-primary-hover); }
+.lg-btn { background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+.lg-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.lg-btn:disabled { opacity: 0.5; cursor: default; }
 .lg-btn-ghost { background: transparent; color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l2); }
 .lg-btn-ghost:hover { background: var(--dsw-alias-bg-layer-2); }
 .lg-list { margin: 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
