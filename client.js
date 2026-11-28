@@ -1,0 +1,129 @@
+window.__ModuleLoader__.load({
+  id: 'llm-guard',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect, useSyncExternalStore } = React;
+
+    const en = {
+      title: 'LLM guard',
+      intro: 'Local reverse proxy that masks secrets in outgoing LLM requests and restores them in responses (SSE and tool-call arguments included).',
+      setupTitle: 'Setup',
+      step1: '1. Install: Plugins → Add plugin → this package directory. DSH writes the profile itself.',
+      step2: '2. Config: copy config.example.json to config.json in the package (or set the path below). Keep the default upstreams or set your gateway.',
+      step3: '3. Routes: Settings → Models → provider → Edit → Customized settings → Base URL: Anthropic protocol → http://127.0.0.1:8787, OpenAI-compatible (api openai-completions) → http://127.0.0.1:8787/v1. OAuth routes are not proxied.',
+      step4: '4. Verify: make health from the package directory (liveness); commands/canary-run.md proves masking.',
+      warnTitle: 'Keep in mind',
+      warn1: 'Plugin off + route overrides left in place = requests fail (fail-closed). Keep a manual instance (make start) or remove the overrides.',
+      warn2: 'Config changes need a proxy restart; the vault is cleared and old placeholders are not restored.',
+      warn3: 'Best-effort protection: passthrough (/v1/files*, /v1/tools/*), encoded and paraphrased secrets are not covered.',
+      agentNote: 'The agent has the llm_guard tool (status / doctor / init-config / apply-overrides / remove-overrides) and the llm-guard-setup skill.',
+      cfgTitle: 'Config file',
+      cfgLabel: 'configPath',
+      cfgHint: 'Path to config.json; relative paths resolve from the package directory. Empty = package default. Saved in place; the proxy picks it up on the next plugin activation (toggle in Plugins).',
+      save: 'Save',
+      clear: 'Reset to default',
+      saved: 'Saved.',
+      refused: 'Write refused by the Host; the previous value stands.',
+      unavailable: 'The settings form is unavailable in this profile.',
+      loading: 'Loading…',
+    };
+    const ru = {
+      title: 'LLM guard',
+      intro: 'Локальный reverse-прокси: маскирует секреты в исходящих запросах к LLM и восстанавливает их в ответах (включая SSE и аргументы tool-call).',
+      setupTitle: 'Настройка',
+      step1: '1. Установка: Плагины → Добавить плагин → директория этого пакета. DSH сам пишет профиль.',
+      step2: '2. Конфиг: скопируйте config.example.json в config.json в каталоге пакета (или задайте путь ниже). Оставьте дефолтные upstreams или укажите свой шлюз.',
+      step3: '3. Маршруты: Настройки → Модели → провайдер → Изменить → Индивидуальные настройки → Базовый URL: протокол Anthropic → http://127.0.0.1:8787, OpenAI-совместимый (api openai-completions) → http://127.0.0.1:8787/v1. OAuth-маршруты через прокси не идут.',
+      step4: '4. Проверка: make health из каталога пакета («жив»); маскирование доказывает commands/canary-run.md.',
+      warnTitle: 'Важно',
+      warn1: 'Выключенный плагин + оставленные override маршрутов = запросы падают (fail-closed). Держите ручной экземпляр (make start) или уберите override.',
+      warn2: 'Смена конфига требует рестарта прокси; vault очищается, старые placeholder\'ы не восстановятся.',
+      warn3: 'Защита best-effort: passthrough (/v1/files*, /v1/tools/*), кодированные и пересказанные секреты не покрыты.',
+      agentNote: 'Агенту доступны инструмент llm_guard (status / doctor / init-config / apply-overrides / remove-overrides) и skill llm-guard-setup.',
+      cfgTitle: 'Файл конфига',
+      cfgLabel: 'configPath',
+      cfgHint: 'Путь к config.json; относительные пути резолвятся от каталога пакета. Пусто = дефолт пакета. Сохраняется на месте; прокси подхватит при следующей активации плагина (тумблер в Plugins).',
+      save: 'Сохранить',
+      clear: 'Сбросить к дефолту',
+      saved: 'Сохранено.',
+      refused: 'Host отклонил запись; прежнее значение сохранено.',
+      unavailable: 'Форма настроек недоступна в этом профиле.',
+      loading: 'Загрузка…',
+    };
+
+    const css = `
+.lg-page { display: flex; flex-direction: column; gap: 16px; padding: 16px; color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 1.5; }
+.lg-card { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.lg-h { font-weight: 600; font-size: 14px; }
+.lg-dim { color: var(--dsw-alias-label-secondary); }
+.lg-cap { color: var(--dsw-alias-label-caption); font-size: 12px; }
+.lg-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.lg-input { flex: 1; min-width: 200px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; color: var(--dsw-alias-label-primary); padding: 6px 10px; font-size: 13px; }
+.lg-btn { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-on-color); border: none; border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+.lg-btn:hover { background: var(--dsw-alias-button-primary-hover); }
+.lg-btn-ghost { background: transparent; color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l2); }
+.lg-btn-ghost:hover { background: var(--dsw-alias-bg-layer-2); }
+.lg-list { margin: 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+`;
+
+    function GuardPage({ form, t, embedded }) {
+      const snap = useSyncExternalStore(cb => form.subscribe(cb), () => form.getSnapshot());
+      const current = snap.status === 'ready' ? (snap.value && snap.value.configPath) || '' : '';
+      const [draft, setDraft] = useState(current);
+      const [note, setNote] = useState(null);
+      const [busy, setBusy] = useState(false);
+      useEffect(() => { setDraft(current); }, [current]);
+      const write = async op => {
+        setBusy(true); setNote(null);
+        try {
+          const ok = await op();
+          setNote(ok ? t('saved') : t('refused'));
+        } catch { setNote(t('refused')); }
+        setBusy(false);
+      };
+      return h('div', { className: 'lg-page' },
+        h('style', null, css),
+        embedded ? null : h('div', { className: 'lg-card' },
+          h('div', { className: 'lg-h' }, t('title')),
+          h('div', { className: 'lg-dim' }, t('intro')),
+          h('div', { className: 'lg-cap' }, t('agentNote'))),
+        h('div', { className: 'lg-card' },
+          h('div', { className: 'lg-h' }, t('setupTitle')),
+          h('ul', { className: 'lg-list' },
+            h('li', null, t('step1')), h('li', null, t('step2')), h('li', null, t('step3')), h('li', null, t('step4')))),
+        h('div', { className: 'lg-card' },
+          h('div', { className: 'lg-h' }, t('warnTitle')),
+          h('ul', { className: 'lg-list lg-dim' },
+            h('li', null, t('warn1')), h('li', null, t('warn2')), h('li', null, t('warn3')))),
+        h('div', { className: 'lg-card' },
+          h('div', { className: 'lg-h' }, t('cfgTitle')),
+          snap.status === 'loading' ? h('div', { className: 'lg-dim' }, t('loading'))
+            : snap.status === 'unavailable' ? h('div', { className: 'lg-dim' }, t('unavailable'))
+            : h(React.Fragment, null,
+              h('div', { className: 'lg-row' },
+                h('input', { className: 'lg-input', value: draft, placeholder: 'config.json', 'aria-label': t('cfgLabel'), spellCheck: false, onChange: e => setDraft(e.target.value) }),
+                h('button', { className: 'lg-btn', disabled: busy || !snap.writable, onClick: () => write(() => draft.trim() ? form.set('configPath', draft.trim()) : form.unset('configPath')) }, t('save')),
+                h('button', { className: 'lg-btn lg-btn-ghost', disabled: busy || !snap.writable, onClick: () => write(() => form.unset('configPath')) }, t('clear'))),
+              h('div', { className: 'lg-cap' }, t('cfgHint')),
+              note ? h('div', { className: 'lg-cap', role: 'status' }, note) : null)));
+    }
+
+    return {
+      inject: ['slots', 'locale', 'configForms'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register('llmGuard', { en, ru }), 'llm-guard: dictionaries');
+        const t = ctx.locale.bind('llmGuard');
+        const form = ctx.configForms.get('llm-guard');
+        ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section', id: 'llm-guard', order: 60, label: () => t('title'), locale: 'llmGuard',
+        }, props => h(GuardPage, { ...props, form, t }))), 'llm-guard: settings page');
+        // The Plugins row page claims settings.section only via module attribution; the keyed row-config slot
+        // is the documented way to put this page on the llm-guard row (key = <package>#<row id>).
+        ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config', key: 'llm-guard#llm-guard',
+        }, props => props.view === 'summary' ? h('span', null, t('intro')) : h(GuardPage, { form, t, embedded: true }))), 'llm-guard: row config page');
+      },
+    };
+  },
+});
