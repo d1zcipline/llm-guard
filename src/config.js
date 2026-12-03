@@ -38,7 +38,11 @@ const warnedInsecure = new Set();
 export function isLoopbackHostname(hostname) {
   return LOOPBACK_HOSTS.has(hostname.endsWith('.') ? hostname.slice(0, -1) : hostname);
 }
-const KNOWN_KEYS = new Set(['port', 'mode', 'secretFiles', 'allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'auditFile', 'upstreams']);
+const KNOWN_KEYS = new Set(['port', 'mode', 'secretFiles', 'allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'auditFile', 'upstreams', 'routes']);
+
+// Named upstreams are client-facing: the name becomes /r/<name>/ in the URL, so keep it path-safe and short.
+export const ROUTE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const MAX_ROUTES = 32;
 
 function requireString(v, msg) {
   if (typeof v !== 'string' || !v) throw new Error('config: ' + msg);
@@ -121,6 +125,22 @@ export function normalizeConfig(cfg) {
   if (c.upstreams.tools !== undefined) {
     if (!c.upstreams.tools || typeof c.upstreams.tools !== 'object') throw new Error('config: upstreams.tools.baseURL must be a non-empty string');
     requireUrl(c.upstreams.tools.baseURL, 'upstreams.tools.baseURL');
+  }
+  if (c.routes !== undefined) {
+    if (!c.routes || typeof c.routes !== 'object' || Array.isArray(c.routes)) throw new Error('config: routes must be an object');
+    const names = Object.keys(c.routes);
+    if (names.length > MAX_ROUTES) throw new Error('config: routes must contain at most ' + MAX_ROUTES + ' entries');
+    const routes = {};
+    for (const [name, route] of Object.entries(c.routes)) {
+      if (!ROUTE_NAME_RE.test(name)) throw new Error('config: route name "' + name + '" must match ' + ROUTE_NAME_RE);
+      if (!route || typeof route !== 'object' || Array.isArray(route)) throw new Error('config: routes.' + name + ' must be an object');
+      if (route.protocol !== 'openai' && route.protocol !== 'anthropic') throw new Error('config: routes.' + name + '.protocol must be openai or anthropic');
+      requireUrl(route.baseURL, 'routes.' + name + '.baseURL');
+      if (route.piProvider !== undefined) requireString(route.piProvider, 'routes.' + name + '.piProvider must be a non-empty string');
+      // Clients append /models or /chat/completions themselves; a trailing slash would produce a double slash upstream.
+      routes[name] = { ...route, baseURL: route.baseURL.replace(/\/+$/, '') };
+    }
+    c.routes = routes;
   }
   return c;
 }

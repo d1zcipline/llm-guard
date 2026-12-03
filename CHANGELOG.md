@@ -3,6 +3,22 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [2.4.0] — 2026-12-03
+Именованные upstream-маршруты: один прокси обслуживает несколько провайдеров, клиент выбирает нужный маршрут путём `/r/<name>/...`. Приёмка — `make test`: **310/310 pass, 0 fail, 0 skip**; живые вызовы Pi на DeepSeek и Qwen через прокси (DeepSeek — ответ, Qwen — 429 upstream, т.е. маршрут дошёл до провайдера).
+
+### Added
+- **`routes` в config.json**: `{ protocol: 'openai'|'anthropic', baseURL, piProvider? }`; имя `[a-z][a-z0-9-]{0,31}`, до 32 маршрутов, trailing slash нормализуется. Старые `upstreams.openai/anthropic` остаются дефолтными, DSH-маршруты не меняются.
+- **Роутинг `/r/<name>/...`**: `/v1/chat/completions` и `/v1/models` — только для `openai`-маршрута, `/v1/messages` и `/v1/files*` — только для `anthropic`; несовпадение — 403, неизвестный маршрут — 404, encoded-разделители по-прежнему 400.
+- **Audit**: поле `upstream` с именем маршрута в req/egress записях.
+- **`scripts/pi-routes.mjs`** (`make pi-on`, `make pi-off`, `make pi-status`): привязка нативных провайдеров Pi к маршрутам через `piProvider`, state и backup для отката, `--port`, `--dry-run`; порт запоминается в state, поэтому off/on не переключает его молча.
+- **`node src/server.js --port <n>`** и `make start-port PORT=<n>`: второй экземпляр на другом порту без отдельного config.json.
+- **Pi-extension `pi-extension/`**: стартует guard при первом открытии сессии Pi и останавливает его, когда завершился последний процесс Pi. Refcount — PID-файлы в `$TMPDIR/llm-guard-pi-<uid>-<port>/`, stale чистятся; останавливается только экземпляр, который стартовал сам (owner + проверка `lsof`/`ps`), ручной/DSH-инстанс не трогается; при `make pi-off` (нет `/r/` в models.json) не стартует. Shutdown только на `reason=quit`; `reload/new/resume/fork` guard не гасят. `agent_start` — safety net: если guard умер между ходами, он поднимается заново; регистрация событий защитная (переименование одного события отключает только его). Только публичный Pi API и Node built-ins, без импорта внутренностей. Установка — symlink в `~/.pi/agent/extensions/llm-guard`.
+
+### Changed
+- Версия 2.4.0 (`package.json`, health `version`).
+
+### Tests
+- +12 тестов (298 → 310): `test/routes.test.js` — выбор upstream, дефолтные маршруты, `/models`, unknown route, protocol mismatch, anthropic route, files+query, auth forwarding, audit `upstream`, encoded path, валидация config, helper apply/off и dry-run.
 ## [2.3.0] — 2026-11-28
 Интеграция в DSH: понятная установка и настройка для пользователя и агента. Приёмка — `make test`: **298/298 pass, 0 fail, 0 skip**; живой canary на обоих протоколах.
 

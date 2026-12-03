@@ -47,6 +47,26 @@ make test             # все 272 теста; make quick — быстрая ю�
 ## Маршруты — кратко
 `POST /v1/chat/completions` → openai и `POST /v1/messages` → anthropic (маскирование + restore, SSE holdback); `GET /v1/models` → openai; `GET /` — публичный health; `/v1/files*` и `/v1/tools/*` — passthrough БЕЗ сканирования; прочие POST → 403 (fail-closed). Коды ответов, таймауты, backpressure, защита Host/Origin — `docs/architecture.md`.
 
+
+### Именованные маршруты — несколько провайдеров через один прокси
+Дефолтные `/v1` (openai) и `/` (anthropic) остаются для DSH. Дополнительные upstream'ы описываются в `routes`, клиент выбирает их префиксом `/r/<name>/`:
+```json
+"routes": {
+  "deepseek": { "protocol": "openai", "baseURL": "https://api.deepseek.com", "piProvider": "deepseek" },
+  "qwen": { "protocol": "openai", "baseURL": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", "piProvider": "qwen-token-plan-individual" }
+}
+```
+Клиентские base URL: OpenAI-совместимый — `http://127.0.0.1:8787/r/<name>/v1`, Anthropic — `http://127.0.0.1:8787/r/<name>`. `piProvider` — необязательная подсказка helper'у для Pi.
+
+Для Pi: `make pi-on` (нативные провайдеры `deepseek` и `qwen-token-plan-individual` начинают смотреть в свои маршруты), `make pi-off` (вернуть прямые endpoint'ы), `make pi-status`. Helper хранит исходные baseURL в `~/.pi/agent/models.guard-state.json`, делает backup и не трогает модели/ключи. Временный второй экземпляр на другом порту: `--port 8788`.
+
+### Автозапуск из Pi
+`pi-extension/` — глобальное расширение Pi: поднимает guard при первом открытии сессии и гасит, когда завершился последний процесс Pi. Refcount — PID-файлы в `$TMPDIR/llm-guard-pi-<uid>-<port>/`; останавливается только экземпляр, который расширение само стартовало (ручной/DSH-инстанс не трогается); при `make pi-off` расширение не стартует, потому что в `models.json` нет `/r/`. Установка:
+```sh
+mkdir -p ~/.pi/agent/extensions
+ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/llm-guard
+```
+Настройки — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`); файл опционален: без него `dir` — родитель realpath symlink'а, `port` — 8788 (шаблон — `config.example.json`). `/guard` в Pi показывает health, число активных сессий и owner; лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log`.
 ## Безопасность — кратко
 - Значения секретов и auth-заголовки НИКОГДА не логируются: audit.jsonl — только типы/счётчики/placeholder-id.
 - Vault в памяти и капнут по размеру; перезапуск теряет карту (рестарт между сессиями рекомендуется). Eviction и trade-off — `docs/security.md`.

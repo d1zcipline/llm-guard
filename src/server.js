@@ -1,7 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadConfig, normalizeConfig, isLoopbackHostname, guardTokenPath, readGuardToken, guardAuthProof } from './config.js';
+import { loadConfig, normalizeConfig, isLoopbackHostname, guardTokenPath, readGuardToken, guardAuthProof, ROUTE_NAME_RE } from './config.js';
 import { Vault } from './vault.js';
 import { maskOpenAIRequest, maskAnthropicRequest, restoreOpenAIResponse, restoreAnthropicResponse } from './mask.js';
 import { restoreText } from './detect.js';
@@ -206,7 +206,9 @@ export async function startServer(cfg, opts = {}) {
     safeLog({ dir: 'config', secretFilesLoaded, secretFileWarnings: vault.loadWarnings });
   }
 
-  async function pipeline(protocol, req, res, bodyBuf) {
+  async function pipeline(protocol, req, res, bodyBuf, upstream) {
+    // A named route carries its own upstream; without one the protocol default applies (DSH keeps working unchanged).
+    const upstreamTag = upstream?.name ? { upstream: upstream.name } : {};
     let body;
     try { body = JSON.parse(bodyBuf.toString('utf8')); } catch { safeLog({ dir: 'req', route: protocol, rejected: 400 }); return json(res, 400, { error: { message: 'invalid JSON body' } }); }
     // A clear 400 beats a silent 500 from the masker/fetch when messages is not an array of message objects
@@ -225,11 +227,11 @@ export async function startServer(cfg, opts = {}) {
     }
     // audit mode must not touch the traffic: forward the client bytes instead of a JSON re-serialization
     const forwardBody = cfg.mode === 'mask' ? JSON.stringify(masked) : bodyBuf;
-    const reqLog = { dir: 'req', route: protocol, mode: cfg.mode, detections: det.length, types: [...new Set(det.map(d => d.type))] };
+    const reqLog = { dir: 'req', route: protocol, ...upstreamTag, mode: cfg.mode, detections: det.length, types: [...new Set(det.map(d => d.type))] };
     const markers = markerSummaries(det);
     if (markers.length) reqLog.markers = markers;
     safeLog(reqLog);
-    const upstreamBase = protocol === 'openai' ? cfg.upstreams.openai.baseURL : cfg.upstreams.anthropic.baseURL;
+    const upstreamBase = upstream?.baseURL ?? (protocol === 'openai' ? cfg.upstreams.openai.baseURL : cfg.upstreams.anthropic.baseURL);
     const upstreamPath = protocol === 'openai' ? '/chat/completions' : '/v1/messages';
     const headers = fwdHeaders(req);
     headers['content-type'] = 'application/json';
@@ -238,22 +240,22 @@ export async function startServer(cfg, opts = {}) {
     const timer = setTimeout(() => { abortReason = abortReason ?? 'timeout'; ctrl.abort(); }, cfg.upstreamTimeoutMs);
     res.on('close', () => { abortReason = abortReason ?? 'client'; ctrl.abort(); }); // client gone: stop reading (and paying for) upstream
     try {
-      safeLog({ dir: 'egress', route: protocol, attempt: true, mode: cfg.mode });
+      safeLog({ dir: 'egress', route: protocol, ...upstreamTag, attempt: true, mode: cfg.mode });
       let up;
       try {
         up = await fetch(upstreamBase + upstreamPath, { method: 'POST', headers, body: forwardBody, signal: ctrl.signal, redirect: 'error' });
       } catch {
-        safeLog({ dir: 'egress', route: protocol, upstreamStatus: null, error: 'timeout' });
+        safeLog({ dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: null, error: 'timeout' });
         return json(res, 504, { error: { message: 'upstream timeout or unreachable' } });
       }
       const isStream = (up.headers.get('content-type') || '').includes('text/event-stream');
       if (!up.ok) {
         let text;
         try { text = (await readResponse(up, cfg.maxResponseBytes)).toString('utf8'); } catch (e) {
-          safeLog({ dir: 'egress', route: protocol, upstreamStatus: up.status, error: 'response' });
+          safeLog({ dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: up.status, error: 'response' });
           return json(res, e.status || 504, { error: { message: e.status === 502 ? 'upstream response too large' : 'upstream timeout or unreachable' } });
         }
-        safeLog({ dir: 'egress', route: protocol, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0 });
+        safeLog({ dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0 });
         // 4xx/5xx bodies carried a masked secret too; a secret with a quote would break the JSON without escaping
         let asJson = false;
         try { JSON.parse(text); asJson = true; } catch { /* non-JSON error body */ }
@@ -294,14 +296,14 @@ export async function startServer(cfg, opts = {}) {
         }
         // break releases the reader lock (same rule as readResponse); only now may the upstream connection be closed
         if (done) await up.body.cancel().catch(() => {});
-        const egress = { dir: 'egress', route: protocol, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0, streamed: true };
+        const egress = { dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0, streamed: true };
         if (streamAborted) { egress.aborted = true; egress.reason = streamAborted; }
         safeLog(egress);
         return res.end();
       }
       let text;
       try { text = (await readResponse(up, cfg.maxResponseBytes)).toString('utf8'); } catch (e) {
-        safeLog({ dir: 'egress', route: protocol, upstreamStatus: up.status, error: 'response' });
+        safeLog({ dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: up.status, error: 'response' });
         return json(res, e.status || 504, { error: { message: e.status === 502 ? 'upstream response too large' : 'upstream timeout or unreachable' } });
       }
       let parsed = null;
@@ -310,7 +312,7 @@ export async function startServer(cfg, opts = {}) {
       if (parsed !== null) {
         try { restored = restoreFn(parsed, vault); } catch { restored = undefined; }
       }
-      safeLog({ dir: 'egress', route: protocol, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0 });
+      safeLog({ dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0 });
       if (restored !== undefined) return json(res, up.status, restored, relayHeaders(up));
       // JSON restore failed or the body is not JSON: restore on the raw text. jsonEscape keeps
       // quotes and newlines inside secrets valid when the text itself is a JSON document.
@@ -322,7 +324,7 @@ export async function startServer(cfg, opts = {}) {
     }
   }
 
-  async function passthroughTo(req, res, url, base, kind, route) {
+  async function passthroughTo(req, res, url, base, kind, route, pathname = url.pathname) {
     const bodyBuf = await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs);
     const headers = fwdHeaders(req);
     const ctrl = new AbortController();
@@ -334,7 +336,7 @@ export async function startServer(cfg, opts = {}) {
       try {
         // GET/HEAD with a body is a aller to drop the body, not a reason to fail
         const sendsBody = req.method !== 'GET' && req.method !== 'HEAD' && bodyBuf.length > 0;
-        up = await fetch(base + url.pathname + url.search, { method: req.method, headers, body: sendsBody ? bodyBuf : undefined, signal: ctrl.signal, redirect: 'error', duplex: 'half' });
+        up = await fetch(base + pathname + url.search, { method: req.method, headers, body: sendsBody ? bodyBuf : undefined, signal: ctrl.signal, redirect: 'error', duplex: 'half' });
       } catch {
         safeLog({ dir: kind, route, error: 'timeout' });
         return json(res, 504, { error: { message: 'upstream timeout or unreachable' } });
@@ -370,7 +372,7 @@ export async function startServer(cfg, opts = {}) {
         return json(res, 403, { error: { message: 'host not allowed by guard' } });
       }
       const url = new URL(req.url, 'http://localhost');
-      const p = url.pathname;
+      let p = url.pathname;
       // Encoded separators would let a files passthrough request route into the masking pipeline upstream
       if (ENCODED_SEPARATOR_RE.test(req.url.split('?')[0]) || ENCODED_SEPARATOR_RE.test(p)) {
         safeLog({ dir: 'req', rejected: 400 });
@@ -383,36 +385,78 @@ export async function startServer(cfg, opts = {}) {
         if (typeof challenge === 'string' && GUARD_CHALLENGE_RE.test(challenge)) body.authProof = guardAuthProof(guardToken, challenge);
         return json(res, 200, body);
       }
+      // '/r/<name>/...' selects a named upstream; the remainder is the ordinary API surface.
+      let route = null;
+      let routeName = null;
+      if (p.startsWith('/r/')) {
+        const rest = p.slice(3);
+        const slash = rest.indexOf('/');
+        routeName = slash === -1 ? rest : rest.slice(0, slash);
+        // Reject path-shaped names before they can reach the audit log; only configured names may route.
+        if (!ROUTE_NAME_RE.test(routeName)) {
+          safeLog({ dir: 'req', rejected: 404 });
+          return json(res, 404, { error: { message: 'unknown guard route' } });
+        }
+        route = cfg.routes && Object.hasOwn(cfg.routes, routeName) ? cfg.routes[routeName] : null;
+        if (!route) {
+          safeLog({ dir: 'req', rejected: 404, upstream: routeName });
+          return json(res, 404, { error: { message: 'unknown guard route' } });
+        }
+        p = slash === -1 ? '/' : rest.slice(slash);
+        if (p === '/') {
+          safeLog({ dir: 'req', rejected: 404, upstream: routeName });
+          return json(res, 404, { error: { message: 'not found' } });
+        }
+      }
+      const upstream = route ? { baseURL: route.baseURL, name: routeName } : null;
+      const upstreamTag = route ? { upstream: routeName } : {};
+      // A named route is bound to one protocol; anything else would silently cross providers.
+      const mismatch = (protocol) => {
+        safeLog({ dir: 'req', rejected: 403, ...upstreamTag, protocol });
+        return json(res, 403, { error: { message: 'route "' + routeName + '" does not accept ' + protocol + ' requests' } });
+      };
       if (req.method === 'GET' && p === '/v1/models') {
+        if (route && route.protocol !== 'openai') return mismatch('openai');
+        const modelsBase = route ? route.baseURL : cfg.upstreams.openai.baseURL;
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), cfg.upstreamTimeoutMs);
         res.on('close', () => ctrl.abort());
         try {
-          const up = await fetch(cfg.upstreams.openai.baseURL + '/models', { headers: fwdHeaders(req), signal: ctrl.signal, redirect: 'error' });
+          const up = await fetch(modelsBase + '/models', { headers: fwdHeaders(req), signal: ctrl.signal, redirect: 'error' });
           let buf;
           try { buf = await readResponse(up, cfg.maxResponseBytes); } catch (e) {
-            safeLog({ dir: 'egress', route: 'models', upstreamStatus: up.status, error: 'response' });
+            safeLog({ dir: 'egress', route: 'models', ...upstreamTag, upstreamStatus: up.status, error: 'response' });
             return json(res, e.status || 504, { error: { message: e.status === 502 ? 'upstream response too large' : 'upstream timeout or unreachable' } });
           }
-          safeLog({ dir: 'egress', route: 'models', upstreamStatus: up.status });
+          safeLog({ dir: 'egress', route: 'models', ...upstreamTag, upstreamStatus: up.status });
           res.writeHead(up.status, { 'content-type': up.headers.get('content-type') || 'application/json', ...relayHeaders(up) });
           return res.end(buf);
         } catch {
-          safeLog({ dir: 'egress', route: 'models', upstreamStatus: null, error: 'timeout' });
+          safeLog({ dir: 'egress', route: 'models', ...upstreamTag, upstreamStatus: null, error: 'timeout' });
           return json(res, 504, { error: { message: 'upstream timeout or unreachable' } });
         } finally {
           clearTimeout(timer);
         }
       }
-      if (p === '/v1/files' || FILES_PATH_RE.test(p)) return await passthroughTo(req, res, url, cfg.upstreams.anthropic.baseURL, 'files', '/v1/files/*');
+      if (p === '/v1/files' || FILES_PATH_RE.test(p)) {
+        if (route && route.protocol !== 'anthropic') return mismatch('anthropic');
+        const filesBase = route ? route.baseURL : cfg.upstreams.anthropic.baseURL;
+        return await passthroughTo(req, res, url, filesBase, 'files', '/v1/files/*', p);
+      }
       if (p.startsWith('/v1/tools/')) {
         const toolsBase = cfg.upstreams.tools?.baseURL;
         // fail-closed: without an configured tools host the client's auth must not go to a third party
         if (!toolsBase) { safeLog({ dir: 'tools', route: '/v1/tools/*', rejected: 403 }); return json(res, 403, { error: { message: 'tools upstream is not configured' } }); }
-        return await passthroughTo(req, res, url, toolsBase, 'tools', '/v1/tools/*');
+        return await passthroughTo(req, res, url, toolsBase, 'tools', '/v1/tools/*', p);
       }
-      if (req.method === 'POST' && p === '/v1/chat/completions') return await pipeline('openai', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs));
-      if (req.method === 'POST' && p === '/v1/messages') return await pipeline('anthropic', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs));
+      if (req.method === 'POST' && p === '/v1/chat/completions') {
+        if (route && route.protocol !== 'openai') return mismatch('openai');
+        return await pipeline('openai', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs), upstream);
+      }
+      if (req.method === 'POST' && p === '/v1/messages') {
+        if (route && route.protocol !== 'anthropic') return mismatch('anthropic');
+        return await pipeline('anthropic', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs), upstream);
+      }
       if (req.method === 'POST') { safeLog({ dir: 'req', rejected: 403 }); return json(res, 403, { error: { message: 'path not allowed by guard' } }); }
       safeLog({ dir: 'req', rejected: 404 });
       return json(res, 404, { error: { message: 'not found' } });
@@ -438,7 +482,22 @@ export async function startServer(cfg, opts = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const cfg = loadConfig(process.argv[2]);
-  const { port } = await startServer(cfg);
-  process.stdout.write(`llm-guard listening on 127.0.0.1:${port} mode=${cfg.mode}\n`);
+  // A second instance for named routes must not require a second config file: --port overrides config.port.
+  const args = process.argv.slice(2);
+  let file;
+  let port;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--port') {
+      port = Number(args[++i]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('--port must be an integer 1..65535');
+    } else if (!file) {
+      file = args[i];
+    } else {
+      throw new Error('unexpected argument: ' + args[i]);
+    }
+  }
+  const cfg = loadConfig(file);
+  if (port !== undefined) cfg.port = port;
+  const { port: bound } = await startServer(cfg);
+  process.stdout.write(`llm-guard listening on 127.0.0.1:${bound} mode=${cfg.mode}\n`);
 }
