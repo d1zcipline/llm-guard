@@ -1,10 +1,12 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
-import { loadConfig, guardTokenPath, readGuardToken, guardAuthProof } from './src/config.js';
+import { loadConfig, guardTokenPath, readGuardToken } from './src/config.js';
+import { doctorFindings, configHashOf } from './src/doctor.js';
+export { doctorFindings, configHashOf } from './src/doctor.js';
 import { routeSummary, applyOverrides, removeOverrides } from './src/overrides.js';
+import { probeGuard, probeGuardWithRetry } from './src/probe.js';
 export { routeSummary, overridePlan } from './src/overrides.js';
 import { startServer } from './src/server.js';
 
@@ -14,9 +16,15 @@ const ownVersion = JSON.parse(readFileSync(path.join(packageDir, 'package.json')
 // configPath is volatile so the DSH settings form edits it in place; the proxy picks the new value up on next activation.
 export const Config = z.object({ configPath: z.string().volatile() });
 
-const PROBE_ATTEMPTS = 3;
-const PROBE_BACKOFF_MS = 40;
 const WATCHDOG_INTERVAL_MS = 30000;
+
+// The token file is runtime state: a missing/corrupt file means "cannot authenticate", never a crash.
+function resolveTokenFile() {
+  return process.env.LLM_GUARD_TOKEN_FILE || guardTokenPath;
+}
+function readToken(file) {
+  try { return readGuardToken(file); } catch { return null; }
+}
 
 // A relative configPath must not silently follow the DSH process cwd.
 function resolveConfigPath(configPath) {
@@ -58,25 +66,6 @@ export function initConfig(configPath) {
     throw e;
   }
   return { created: true, path: target };
-}
-
-// One diagnosis shared by the agent tool and the UI; pure so every case is testable without DSH.
-// health: probeGuard result (null = nothing answers, {foreign} = unauthenticated, {guard,mode,version} = verified).
-export function doctorFindings({ health, cfg, routes, configError }) {
-  const findings = [];
-  const guarded = (routes ?? []).filter(r => r.guarded);
-  if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
-  if (health?.foreign) {
-    findings.push({ severity: 'error', code: 'foreign-port', message: `port ${cfg?.port} answers but is not an authenticated llm-guard`, remedy: 'stop the foreign process or change port in config.json' });
-  } else if (!health?.guard) {
-    if (guarded.length) findings.push({ severity: 'error', code: 'fail-closed', message: `${guarded.length} route(s) point at the guard but it is not running; protected requests fail`, remedy: 'enable the plugin or run make start, or remove the baseURL overrides' });
-    else findings.push({ severity: 'info', code: 'stopped', message: 'guard is not running and no route points at it', remedy: 'enable the plugin to start protecting traffic' });
-  } else {
-    if (!guarded.length) findings.push({ severity: 'warn', code: 'unprotected', message: 'guard is running but no provider route points at it; traffic is NOT masked', remedy: 'Settings → Models → provider → Edit → Customized settings → Base URL → the guard URL' });
-    if (health.mode === 'audit') findings.push({ severity: 'warn', code: 'audit-mode', message: 'guard runs in audit mode: traffic is logged but NOT masked', remedy: 'set mode=mask in config.json and restart the proxy' });
-    if (cfg && health.mode !== cfg.mode) findings.push({ severity: 'error', code: 'mode-mismatch', message: `guard runs mode=${health.mode} but config asks mode=${cfg.mode}`, remedy: 'restart the guard with the configured mode' });
-  }
-  return findings;
 }
 
 // token null/absent -> health null (nothing can be verified); the caller resolves the token file.
@@ -138,75 +127,9 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null });
       const base = { configError, port, health: status.health, routes: status.routes };
       if (args.action === 'status') return base;
-      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError }) };
+      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError, configHash: cfg ? configHashOf(cfg) : null }) };
     },
   };
-}
-
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-// Challenge-response (round 4, contract A2): the plugin sends a fresh nonce and expects HMAC-SHA256(token, nonce). The
-// token itself never crosses the socket, so a process that squats the port cannot forge a proof without reading the
-// 0600 token file; a fresh nonce per probe also makes replaying a captured proof useless.
-function validHealth(body) {
-  return body?.ok === true
-    && body.guard === 'llm-guard'
-    && (body.mode === 'mask' || body.mode === 'audit')
-    && typeof body.version === 'string' && body.version.length > 0;
-}
-
-const CHALLENGE_HEX_BYTES = 16;
-function newChallenge() { return randomBytes(CHALLENGE_HEX_BYTES).toString('hex'); }
-
-function proofMatches(expected, presented) {
-  if (typeof presented !== 'string') return false;
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(presented, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-// The token file is runtime state: a missing/corrupt file means "cannot authenticate", never a crash.
-// LLM_GUARD_TOKEN_FILE is the supported isolation seam for tests/containers: without it the plugin and the guard it
-// starts share the package runtime file, and a test run could rewrite the live credential (R4-REV-03).
-function resolveTokenFile() {
-  return process.env.LLM_GUARD_TOKEN_FILE || guardTokenPath;
-}
-function readToken(file) {
-  try { return readGuardToken(file); } catch { return null; }
-}
-
-async function probeGuard(port, token) {
-  // Without the key nothing can be verified: treat the instance as foreign and let the caller fail closed.
-  if (typeof token !== 'string' || !token) return null;
-  const challenge = newChallenge();
-  try {
-    // redirect:'error' keeps the guard-wide invariant: a local 302 must not become an external health fetch.
-    const res = await fetch(`http://127.0.0.1:${port}/`, {
-      headers: { 'x-guard-challenge': challenge },
-      signal: AbortSignal.timeout(1000),
-      redirect: 'error',
-    });
-    const body = await res.json();
-    if (!res.ok || body?.ok !== true) return null;
-    if (!validHealth(body)) return { foreign: 'marker' };
-    // Only a process holding the token file can answer the fresh nonce; a stale manual build (<2.2.0 token protocol)
-    // and any port squatter without the file fail here (fail-closed, operator restarts the manual instance).
-    if (!proofMatches(guardAuthProof(token, challenge), body.authProof)) return { foreign: 'unauthenticated' };
-    return { guard: true, mode: body.mode, version: body.version };
-  } catch {
-    return null;
-  }
-}
-
-// A manual instance may still be binding, or its health may be over the concurrency cap for a moment: a single probe
-// is a race that ends in EADDRINUSE instead of reuse (P2-3).
-async function probeGuardWithRetry(port, token) {
-  for (let attempt = 1; attempt <= PROBE_ATTEMPTS; attempt++) {
-    const found = await probeGuard(port, token);
-    if (found) return found;
-    if (attempt < PROBE_ATTEMPTS) await delay(PROBE_BACKOFF_MS * attempt);
-  }
-  return null;
 }
 
 // cfg.mode is what the operator asked for, health.mode is what the running process does; a silent mismatch masks

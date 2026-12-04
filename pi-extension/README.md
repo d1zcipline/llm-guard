@@ -12,10 +12,28 @@ Starts `llm-guard` on the first Pi session and stops it when the last Pi process
 Install (global, auto-discovered):
 
 ```sh
-ln -s /Users/wld/Documents/dsh-workspace/sandbox/llm-guard/pi-extension ~/.pi/agent/extensions/llm-guard
+make pi-install      # symlink into ~/.pi/agent/extensions/llm-guard, checks config.json/models.json
+make pi-on           # bind Pi providers to the guard routes
+make pi-uninstall    # remove the symlink only; models.json stays untouched (use make pi-off)
 ```
 
-Config: `config.json` (`dir`, `port`, optional `node`, `manage`, `models`, `auditFile`, timeouts). The managed guard gets its own `audit-pi-<port>.jsonl` by default, so it never rotates DSH's `audit.jsonl`. Its `guard.log` in `$TMPDIR/llm-guard-pi-<uid>-<port>/` is created 0600 (an older 0644 log is chmod-ed on first write).
+The installer is idempotent, refuses to replace a real directory or a link that points elsewhere, and generates `config.json` without a pinned port: the port comes from the guard's `config.json`, so the extension and `pi-routes` cannot drift apart. An explicit `port` in the extension config still wins (temporary second instance). Tests cover the generated file, the port fallback and the conflict cases.
+
+`make pi-install --package` uses the documented Pi package flow (`pi install <repo>`, manifest `pi.extensions` in the root `package.json`) instead of a symlink; `make pi-uninstall --package` maps to `pi remove`.
+
+Commands: `/guard` (health, verification, sessions, owner), `/guard setup` (config, `piProvider` routes, port match, guard state), `/guard on|off` (reuse `scripts/pi-routes.mjs`, no terminal needed), `/guard restart` (apply a `config.json` edit; the vault is cleared). The command offers TAB completion for its subcommands.
+
+## Pi API practices applied
+
+Following the Pi extension contract (`packages/coding-agent/docs/extensions.md`):
+
+- The factory is typed with `ExtensionAPI`; context helpers use `ExtensionContext`/`ExtensionCommandContext`. The import is type-only, so the host supplies it and the extension stays zero-dependency.
+- No processes or timers start in the factory: the guard starts from `session_start`/`agent_start`, and `session_shutdown` is idempotent (it keeps the shared guard for `reload`/`new`/`resume`/`fork`, stops it on `quit`).
+- Persistent state goes to the footer via `ctx.ui.setStatus('llm-guard', …)` and is cleared on shutdown; `ctx.ui.notify` is used for events only. Both are guarded by `ctx.hasUI`, so print/JSON modes stay silent.
+- `/guard on|off` runs `pi-routes.mjs` with async `execFile`, so the TUI is not blocked; every handler catches its own errors so a bug cannot take the session down.
+- `session_start` respects `models.json` (no guard for routes that are off) and reports a port mismatch as an error instead of silently doing nothing.
+
+Config: `config.json` (`dir`, `port`, optional `node`, `manage`, `models`, `guardConfig`, `auditFile`, timeouts). The managed guard gets its own `audit-pi-<port>.jsonl` by default, so it never rotates DSH's `audit.jsonl`. Its `guard.log` in `$TMPDIR/llm-guard-pi-<uid>-<port>/` is created 0600 (an older 0644 log is chmod-ed on first write).
 ## Native Pi API only
 
 The extension uses the public extension contract: `export default function (pi)`, `pi.on('session_start' | 'agent_start' | 'session_shutdown')`, `pi.registerCommand()`, `ctx.hasUI`, `ctx.ui.notify`. It does not import Pi internals, patch the `pi` binary, or wrap the TUI.

@@ -1,4 +1,4 @@
-.PHONY: test quick start start-port health audit pi-on pi-off pi-status
+.PHONY: test quick start start-port health doctor canary setup audit pi-on pi-off pi-status pi-install pi-uninstall
 PORT ?= 8787
 test:
 	node --test test/ pi-extension/test/
@@ -10,6 +10,12 @@ start-port:
 	node src/server.js --port $(PORT)
 health:
 	curl -s http://127.0.0.1:$(PORT)/
+doctor:
+	node scripts/doctor.mjs
+canary:
+	node scripts/canary.mjs
+setup:
+	node scripts/setup.mjs
 audit:
 	tail -20 audit.jsonl
 pi-on:
@@ -18,3 +24,7 @@ pi-off:
 	node scripts/pi-routes.mjs off
 pi-status:
 	node scripts/pi-routes.mjs status
+pi-install:
+	node scripts/pi-install.mjs
+pi-uninstall:
+	node scripts/pi-install.mjs --uninstall

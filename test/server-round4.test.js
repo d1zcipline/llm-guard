@@ -166,7 +166,7 @@ test('A2: public health is unchanged without a valid challenge and never echoes 
       const raw = await res.text();
       const body = JSON.parse(raw);
       assert.equal(res.status, 200);
-      assert.deepEqual(Object.keys(body).sort(), ['guard', 'mode', 'ok', 'version'], 'stay on the public shape: ' + JSON.stringify(headers));
+      assert.deepEqual(Object.keys(body).sort(), ['configHash', 'guard', 'mode', 'ok', 'version'], 'stay on the public shape: ' + JSON.stringify(headers));
       assert.equal(body.ok, true);
       assert.equal(body.guard, 'llm-guard');
       assert.equal(body.mode, 'mask');

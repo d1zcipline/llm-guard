@@ -9,7 +9,7 @@
 
 ## Как проверить свою работу
 - Быстрая петля: `make quick` — юнит-тесты детекта/mask/sse, < 1 с.
-- Полная проверка: `make test` — все 272 теста, включая интеграцию с mock-upstream, regression и DSH-плагин.
+- Полная проверка: `make test` — все тесты (сейчас 368), включая интеграцию с mock-upstream, regression, Pi-extension и CLI (`doctor`/`canary`/`setup`).
 - Задача сделана, когда `make test` возвращает 0. Живое поведение подтверждается canary-задачей: `commands/canary-run.md`.
 
 ## Ограничения (проверяемые)

@@ -4,9 +4,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 const extensionDir = path.dirname(fileURLToPath(import.meta.url));
 let config = {};
@@ -23,7 +25,21 @@ function resolveGuardDir() {
   return path.resolve(extensionDir, '..');
 }
 const guardDir = resolveGuardDir();
-const port = Number(config.port) || 8788;
+const guardConfigPath = config.guardConfig || path.join(guardDir, 'config.json');
+
+// One port for both halves of the wiring: pi-routes writes models.json with the guard config's port, so a fresh
+// install must not start here on a different one — the guard would run but nobody would call it (fail-closed).
+// An explicit port in this extension's config.json still wins (temporary second instance on another port).
+function resolveGuardPort() {
+  const explicit = Number(config.port);
+  if (Number.isInteger(explicit) && explicit > 0 && explicit <= 65535) return explicit;
+  try {
+    const fromGuard = Number(JSON.parse(fs.readFileSync(guardConfigPath, 'utf8')).port);
+    if (Number.isInteger(fromGuard) && fromGuard > 0 && fromGuard <= 65535) return fromGuard;
+  } catch { /* no guard config yet: keep the historical default */ }
+  return 8788;
+}
+const port = resolveGuardPort();
 const manage = config.manage !== false;
 const startTimeoutMs = Number(config.startTimeoutMs) || 8000;
 const stopTimeoutMs = Number(config.stopTimeoutMs) || 2500;
@@ -41,6 +57,7 @@ const tokenFile = path.join(guardDir, '.guard-token');
 const GUARD_TOKEN_RE = /^[0-9a-f]{64}$/i;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const execFileAsync = promisify(execFile);
 let logFileSecured = false;
 function log(message) {
   try {
@@ -97,12 +114,18 @@ function reportUnverified(ctx, state) {
   notifyUI(ctx, 'llm-guard на :' + port + ' неверифицирован: порт занят чужим процессом (нет authProof); лог: ' + logFile);
 }
 
+// Ports of the guard routes present in models.json. Empty = routes are off (make pi-off / /guard off).
+function routePorts() {
+  let text;
+  try { text = fs.readFileSync(modelsPath, 'utf8'); } catch { return []; }
+  const ports = new Set();
+  for (const match of text.matchAll(/(?:127\.0\.0\.1|localhost):(\d+)\/r\//g)) ports.add(Number(match[1]));
+  return [...ports];
+}
+
 // Disabled proxy (make pi-off) leaves no /r/ baseUrl in models.json: do not start a guard nobody uses.
 function routingEnabled() {
-  try {
-    const text = fs.readFileSync(modelsPath, 'utf8');
-    return text.includes('127.0.0.1:' + port + '/r/') || text.includes('localhost:' + port + '/r/');
-  } catch { return false; }
+  return routePorts().includes(port);
 }
 
 function alive(pid) {
@@ -234,6 +257,26 @@ function acquireStopLock() {
   }
 }
 
+// Ownership is proven by the owner file plus a matching listener and command line: a manual instance or a port
+// squatter is never killed. Returns true only when this extension stopped the process it started.
+async function stopOwnedGuard() {
+  let owner;
+  try { owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { return false; }
+  const pid = Number(owner?.pid);
+  if (!pid || !alive(pid)) { fs.rmSync(ownerFile, { force: true }); return false; }
+  const listener = listenerPid();
+  if (listener && listener !== pid) { log('port owned by ' + listener + ', leaving pid ' + pid); fs.rmSync(ownerFile, { force: true }); return false; }
+  const command = psCommand(pid);
+  if (!command.includes('src/server.js') || !command.includes(String(port))) { log('pid ' + pid + ' is not the guard, leaving it'); fs.rmSync(ownerFile, { force: true }); return false; }
+  log('stopping pid=' + pid);
+  try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+  const end = Date.now() + stopTimeoutMs;
+  while (Date.now() < end && alive(pid)) await sleep(100);
+  if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+  fs.rmSync(ownerFile, { force: true });
+  return true;
+}
+
 async function stopIfIdle() {
   removePresence();
   if (!manage) return;
@@ -241,26 +284,87 @@ async function stopIfIdle() {
   try {
     const active = activeSessions();
     if (active.length) { log('sessions still active: ' + active.join(',')); return; }
-    let owner;
-    try { owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { return; }
-    const pid = Number(owner?.pid);
-    if (!pid || !alive(pid)) { fs.rmSync(ownerFile, { force: true }); return; }
-    const listener = listenerPid();
-    if (listener && listener !== pid) { log('port owned by ' + listener + ', leaving pid ' + pid); fs.rmSync(ownerFile, { force: true }); return; }
-    const command = psCommand(pid);
-    if (!command.includes('src/server.js') || !command.includes(String(port))) { log('pid ' + pid + ' is not the guard, leaving it'); fs.rmSync(ownerFile, { force: true }); return; }
-    log('stopping pid=' + pid);
-    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
-    const end = Date.now() + stopTimeoutMs;
-    while (Date.now() < end && alive(pid)) await sleep(100);
-    if (alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
-    fs.rmSync(ownerFile, { force: true });
+    await stopOwnedGuard();
   } finally {
     try { fs.rmdirSync(stopLockFile); } catch { /* already gone */ }
   }
 }
 
-export default function (pi) {
+function notify(ctx: ExtensionContext, text: string, level: 'info' | 'warning' | 'error' = 'info') {
+  try { if (ctx?.hasUI) ctx.ui.notify(text, level); } catch { /* a UI error must not break a session */ }
+}
+
+// Persistent footer state (status-line.ts pattern) instead of repeated notifications: `notify` is for events,
+// `setStatus` is for "what is true now". Both are fire-and-forget and must be guarded by ctx.hasUI.
+function setGuardStatus(ctx: ExtensionContext, text: string | undefined) {
+  try { if (ctx?.hasUI) ctx.ui.setStatus('llm-guard', text); } catch { /* a UI error must not break a session */ }
+}
+
+function guardStateText(state: { verified?: boolean; up?: boolean } | null) {
+  return 'llm-guard :' + port + ' ' + (state?.verified ? 'up' : state?.up ? 'unverified' : 'down');
+}
+
+// /guard on|off reuses the helper that owns the models.json wiring, so backup/state/original-endpoint rules stay in one place.
+async function toggleRoutes(sub, ctx: ExtensionCommandContext) {
+  const script = path.join(guardDir, 'scripts', 'pi-routes.mjs');
+  if (!fs.existsSync(script)) return notify(ctx, 'llm-guard: не найден ' + script + '; переключите маршруты вручную (make pi-' + sub + ')', 'error');
+  const args = [script, sub === 'on' ? 'apply' : 'off', '--config', guardConfigPath, '--models', modelsPath, '--state', path.join(path.dirname(modelsPath), 'models.guard-state.json'), '--port', String(port)];
+  // Async exec keeps Pi's UI responsive; a sync spawn would freeze the TUI for the helper's lifetime.
+  let out = '';
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, args, { timeout: 15000 });
+    out = (stdout + stderr).trim();
+  } catch (error) {
+    out = String(error?.stdout ?? '') + String(error?.stderr ?? '');
+    return notify(ctx, 'llm-guard: /guard ' + sub + ' не удался: ' + (out.trim().split('\n').slice(-3).join('; ') || error?.message || 'error'), 'error');
+  }
+  const tail = out.split('\n').filter(Boolean).slice(-3).join('; ');
+  log('/guard ' + sub + ' port=' + port);
+  if (sub === 'off') {
+    if (manage) await stopOwnedGuard();
+  } else {
+    await startIfNeeded(ctx);
+  }
+  setGuardStatus(ctx, guardStateText(await probe()));
+  notify(ctx, 'llm-guard: маршруты Pi ' + (sub === 'on' ? 'включены' : 'выключены') + (tail ? ' — ' + tail : ''));
+}
+
+// Config edits (mode, upstreams, secretFiles) are read once at proxy start: only a restart applies them.
+async function restartGuard(ctx: ExtensionCommandContext) {
+  if (!manage) return notify(ctx, 'llm-guard: manage=false — перезапуск не выполняется', 'warning');
+  const before = await probe();
+  if (before.up && !before.verified) return reportUnverified(ctx, before);
+  const stopped = await stopOwnedGuard();
+  if (!stopped && before.up) return notify(ctx, 'llm-guard :' + port + ' занят не нашим инстансом; перезапустите его вручную (лог: ' + logFile + ')', 'warning');
+  await startIfNeeded(ctx);
+  const after = await probe();
+  setGuardStatus(ctx, guardStateText(after));
+  notify(ctx, 'llm-guard :' + port + ' ' + (after.verified ? 'перезапущен (verified)' : 'не поднялся после рестарта') + '; лог: ' + logFile, after.verified ? 'info' : 'error');
+}
+
+async function setupReport(ctx: ExtensionCommandContext) {
+  const state = await probe();
+  let cfg = null;
+  try { cfg = JSON.parse(fs.readFileSync(guardConfigPath, 'utf8')); } catch { /* missing or invalid */ }
+  const routes = cfg?.routes && typeof cfg.routes === 'object'
+    ? Object.entries(cfg.routes).filter(([, route]) => route && typeof route.piProvider === 'string' && route.piProvider)
+    : [];
+  const ports = routePorts();
+  const routing = ports.includes(port) ? 'models -> guard :' + port : ports.length ? 'models -> :' + ports.join(',') + ' (не совпадает)' : 'маршруты не включены';
+  const lines = [
+    'dir=' + guardDir,
+    'port=' + port,
+    'config=' + (cfg ? 'ok' : 'НЕ НАЙДЕН: ' + guardConfigPath),
+    'piProviders=' + (routes.length ? routes.map(([name, route]) => name + '->' + route.piProvider).join(',') : 'нет (make pi-on нечего привязывать)'),
+    routing,
+    'guard=' + (state.verified ? 'up verified' : state.up ? 'up unverified' : 'down'),
+  ];
+  const healthy = Boolean(cfg) && state.verified && routes.length > 0 && ports.includes(port);
+  setGuardStatus(ctx, guardStateText(state));
+  notify(ctx, 'llm-guard setup: ' + lines.join('; ') + '; log=' + logFile, healthy ? 'info' : 'warning');
+}
+
+export default function (pi: ExtensionAPI) {
   let participating = false;
 
   // Register defensively: a future Pi that renames an event should disable one hook, not the whole extension.
@@ -280,12 +384,19 @@ export default function (pi) {
 
   subscribe('session_start', async (_event, ctx) => {
     try {
-      if (!routingEnabled()) { log('routing disabled in ' + modelsPath + '; not starting'); return; }
+      if (!routingEnabled()) {
+        const other = routePorts().filter(p => p !== port);
+        log('routing disabled in ' + modelsPath + ' for :' + port + (other.length ? ' (routes point at :' + other.join(',') + ')' : '') + '; not starting');
+        setGuardStatus(ctx, 'llm-guard :' + port + ' off');
+        if (other.length) notifyUI(ctx, 'llm-guard: models.json указывает на :' + other.join(',') + ', расширение на :' + port + '; guard не стартует — запустите make pi-on или /guard on');
+        return;
+      }
       participate();
       // A quitting session may be stopping the shared guard; wait for it, then restart if needed.
       for (let i = 0; i < 30 && fs.existsSync(stopLockFile); i++) await sleep(100);
       await startIfNeeded(ctx);
       const state = await probe();
+      setGuardStatus(ctx, guardStateText(state));
       log('session_start: guard ' + (state.verified ? 'up (verified)' : state.up ? 'unverified (foreign or token missing)' : 'down') + ' on :' + port);
       if (!state.verified) {
         if (state.up) reportUnverified(ctx, state);
@@ -301,14 +412,18 @@ export default function (pi) {
     try {
       if (!routingEnabled()) return;
       participate();
+      if ((await probe()).verified) return;
       await startIfNeeded(ctx);
+      setGuardStatus(ctx, guardStateText(await probe()));
     } catch (error) {
       log('agent_start error: ' + (error?.stack || error));
     }
   });
 
-  subscribe('session_shutdown', async (event) => {
+  subscribe('session_shutdown', async (event, ctx) => {
     try {
+      // The footer entry belongs to this runtime instance; the next instance sets its own.
+      setGuardStatus(ctx, undefined);
       // reload/new/resume/fork keep the process (and the next session) alive.
       if (event?.reason && event.reason !== 'quit') return;
       if (!participating) return;
@@ -321,15 +436,28 @@ export default function (pi) {
 
   try {
     pi.registerCommand('guard', {
-      description: 'llm-guard status: health, verification, active Pi sessions, owner',
-      handler: async (_args, ctx) => {
+      description: 'llm-guard: /guard [status|on|off|restart|setup] — health, routes, restart after config edits',
+      // Documented command practice: TAB completion for the subcommands (pi.registerCommand getArgumentCompletions).
+      getArgumentCompletions: (prefix: string) => {
+        const items = ['status', 'setup', 'on', 'off', 'restart']
+          .filter(value => value.startsWith(prefix))
+          .map(value => ({ value, label: value }));
+        return items.length ? items : null;
+      },
+      handler: async (args, ctx) => {
+        const sub = String(args ?? '').trim().split(/\s+/)[0] || 'status';
         try {
+          if (sub === 'on' || sub === 'off') return await toggleRoutes(sub, ctx);
+          if (sub === 'restart') return await restartGuard(ctx);
+          if (sub === 'setup') return await setupReport(ctx);
+          if (sub !== 'status') return notify(ctx, 'llm-guard: /guard status|on|off|restart|setup', 'warning');
           const state = await probe();
           const active = activeSessions();
           let owner = 'manual/external';
           try { owner = 'managed pid=' + JSON.parse(fs.readFileSync(ownerFile, 'utf8')).pid; } catch { /* none */ }
           const status = state.verified ? 'up' : state.up ? 'up-unverified' : 'down';
           const text = 'llm-guard :' + port + ' ' + status + '; verified=' + (state.verified ? 'yes' : 'no') + '; sessions=' + active.length + '; ' + owner + '; log=' + logFile;
+          setGuardStatus(ctx, guardStateText(state));
           ctx.ui.notify(text, state.verified ? 'info' : 'warning');
         } catch (error) {
           log('command error: ' + (error?.stack || error));

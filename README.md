@@ -10,7 +10,9 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 - [docs/architecture.md](docs/architecture.md) — поток данных, маршруты и коды ответов, детект, placeholder/vault-механика, SSE, покрытие полей.
 - [docs/operations.md](docs/operations.md) — запуск/остановка, полный справочник config, reuse ручного экземпляра, audit, интеграция DSH, fallback.
 - [docs/security.md](docs/security.md) — модель угроз, границы защиты, vault trade-off, аутентификация reuse, остаточные риски.
-- [docs/testing.md](docs/testing.md) — карта 272 тестов, canary, правило regression.
+- [docs/testing.md](docs/testing.md) — карта 368 тестов, canary, правило regression.
+- [INSTALL.md](INSTALL.md) — короткий путь установки для DSH и Pi.
+- [docs/plan-ux.md](docs/plan-ux.md) — план UX установки/настройки и его статус (этапы 1–7).
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
 - [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/init-config).
@@ -21,18 +23,21 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 
 ### DSH-плагин — пошагово
 1. **Установка:** Plugins → Add plugin → локальная директория пакета (или `plugin_manager install_bundle`). DSH сам пишет профиль; профильные файлы руками не редактируйте. Тумблер — в Plugins.
-2. **Конфиг:** `cp config.example.json config.json` в каталоге пакета; оставьте дефолтные `upstreams.*.baseURL` или укажите свой шлюз (и `secretFiles` при необходимости). Без config.json активация плагина падает.
+2. **Конфиг:** `make setup` (валидирует и пишет `config.json`, старый сохраняет в backup) или `cp config.example.json config.json`; оставьте дефолтные `upstreams.*.baseURL` или укажите свой шлюз (и `secretFiles` при необходимости). Без config.json активация плагина падает.
 3. **Маршруты:** Settings → Models → провайдер → Edit → Customized settings → Base URL (ru: Настройки → Модели → … → Индивидуальные настройки → Базовый URL): Anthropic-протокол → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1` (api `openai-completions`). DSH сам пишет это в patch профиля (строки `llm-deepseek` и `llm-pi-ai`) — профильные файлы руками не редактируйте. Ключи DSH подставляет сам, прокси пробрасывает их upstream. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут.
-4. **Проверка:** из каталога пакета `make health` (при другом port: `make health PORT=8788`) — только «прокси жив»; маскирование доказывает живой canary — `commands/canary-run.md`.
+4. **Проверка:** `make doctor` — один диагноз (конфиг, health, маршруты, находки с рецептами); `make canary` — доказывает маскирование и restore на обоих протоколах без ключей; `make health` — только «прокси жив». Живой canary через реального провайдера — `commands/canary-run.md`. На странице плагина есть кнопки «Скопировать Base URL» для обоих протоколов.
 
 Агенту в новой сессии доступны инструмент `llm_guard` (status/doctor/init-config/apply-overrides/remove-overrides) и skill `llm-guard-setup` — настройка без чтения исходников; override маршрутов автоматизируется только по явной просьбе. Прокси поднимается вместе с DSH и гасится при выгрузке; уже запущенный ручной экземпляр переиспользуется только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Смена config.json требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
 
 ### Вручную (Rex/любой терминал)
 `cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:
 ```
+make setup            # интерактивно/флагами: валидный config.json + backup предыдущего
 make start            # слушает 127.0.0.1:8787 (config.port), foreground; остановить — Ctrl+C
 make health           # проверка (при другом port: make health PORT=8788)
-make test             # 332 теста ядра + 5 тестов Pi-extension; make quick — быстрая юнит-петля
+make doctor           # конфиг + health + маршруты DSH/Pi + находки с рецептами
+make canary           # маскирование/restore на обоих протоколах без ключей
+make test             # 368 тестов (ядро + Pi-extension); make quick — быстрая юнит-петля
 ```
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
 
@@ -63,10 +68,11 @@ make test             # 332 теста ядра + 5 тестов Pi-extension; m
 ### Автозапуск из Pi
 `pi-extension/` — глобальное расширение Pi: поднимает guard при первом открытии сессии и гасит, когда завершился последний процесс Pi. Refcount — PID-файлы в `$TMPDIR/llm-guard-pi-<uid>-<port>/`; останавливается только экземпляр, который расширение само стартовало (ручной/DSH-инстанс не трогается); при `make pi-off` расширение не стартует, потому что в `models.json` нет `/r/`. Установка:
 ```sh
-mkdir -p ~/.pi/agent/extensions
-ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/llm-guard
+make pi-install      # symlink в ~/.pi/agent/extensions/llm-guard + проверка config.json/models.json
+make pi-on           # привязать провайдеров Pi к маршрутам guard
+make pi-uninstall    # убрать symlink (models.json не трогает — для этого make pi-off)
 ```
-Настройки — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`); файл опционален: без него `dir` — родитель realpath symlink'а, `port` — 8788 (шаблон — `config.example.json`). Порт расширение использует только после challenge-response proof с `<dir>/.guard-token`: чужой процесс с поддельным health логируется как `foreign process`, показывается ошибкой и не убивается, а `guard up` не пишется. `/guard` в Pi показывает health, верификацию (`verified=yes/no`), число активных сессий и owner; лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log` (0600).
+`pi-install` идемпотентен, не перезаписывает чужую директорию и генерирует `pi-extension/config.json` без порта: порт берётся из `config.json` guard (если в конфиге расширения `port` не задан явно), поэтому расширение и `make pi-on` не расходятся. Альтернатива — штатный пакетный путь Pi: `pi install "$PWD"` (manifest `pi.extensions` в `package.json`) или `make pi-install --package`; откат — `pi remove "$PWD"`. Файл настроек — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`, `guardConfig`, `auditFile`, таймауты); шаблон — `config.example.json`. Порт расширение использует только после challenge-response proof с `<dir>/.guard-token`: чужой процесс с поддельным health логируется как `foreign process`, показывается ошибкой и не убивается, а `guard up` не пишется. Команды в Pi: `/guard` (health, `verified=yes/no`, число активных сессий, owner), `/guard setup` (диагноз: конфиг, `piProvider`, совпадение порта, состояние guard), `/guard on|off` (маршруты без терминала), `/guard restart` (применить правку `config.json`; vault очищается). Команда даёт TAB-дополнение подкоманд, а состояние guard видно в футере Pi (`llm-guard :<port> up|down`, очищается при выходе). Лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log` (0600).
 ## Безопасность — кратко
 - Значения секретов и auth-заголовки НИКОГДА не логируются: audit.jsonl — только типы/счётчики/placeholder-id.
 - Vault в памяти и капнут по размеру; перезапуск теряет карту (рестарт между сессиями рекомендуется). Eviction и trade-off — `docs/security.md`.
@@ -75,4 +81,4 @@ ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/llm-guard
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты; энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-332 теста ядра (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин) + 5 тестов Pi-extension (challenge-response, скват порта, права лога) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+368 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, installer, doctor/drift, canary, setup-wizard) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.

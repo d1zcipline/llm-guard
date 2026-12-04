@@ -1,6 +1,6 @@
 {
   "name": "llm-guard",
-  "version": "2.5.0",
+  "version": "2.7.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -24,10 +24,17 @@
     "Makefile",
     "AGENTS.md",
     "README.md",
+    "INSTALL.md",
     "CHANGELOG.md"
   ],
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.20.0-alpha.1"
+  },
+  "pi": {
+    "extensions": [
+      "./pi-extension/index.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
   },
   "dsh": {
     "bundle": {

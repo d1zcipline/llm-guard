@@ -39,13 +39,16 @@ function runtimeDir(port) {
 }
 
 // The extension reads config.json next to itself; `manage:false` keeps a test from spawning or stopping anything.
-function extensionDir({ port, dir, manage = false }) {
+// `omitPort` exercises the guard-config fallback, `guardConfig` points at a fixture config outside the repo.
+function extensionDir({ port, dir, manage = false, omitPort = false, config = {}, modelsPort = port }) {
   const target = tmpDir('llm-guard-pi-ext-');
   fs.copyFileSync(extensionSource, path.join(target, 'index.ts'));
   fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify({ type: 'module' }));
   const models = path.join(target, 'models.json');
-  fs.writeFileSync(models, JSON.stringify({ providers: { deepseek: { baseURL: 'http://127.0.0.1:' + port + '/r/deepseek' } } }));
-  fs.writeFileSync(path.join(target, 'config.json'), JSON.stringify({ dir, port, manage, models }));
+  fs.writeFileSync(models, JSON.stringify({ providers: { deepseek: { baseURL: 'http://127.0.0.1:' + modelsPort + '/r/deepseek' } } }));
+  const row = { dir, manage, models, ...config };
+  if (!omitPort) row.port = port;
+  fs.writeFileSync(path.join(target, 'config.json'), JSON.stringify(row));
   return target;
 }
 
@@ -66,7 +69,18 @@ function fakePi() {
 
 function fakeContext() {
   const notes = [];
-  return { notes, ctx: { hasUI: true, ui: { notify: (text, level) => notes.push({ text, level }) } } };
+  const statuses = [];
+  return {
+    notes,
+    statuses,
+    ctx: {
+      hasUI: true,
+      ui: {
+        notify: (text, level) => notes.push({ text, level }),
+        setStatus: (key, text) => statuses.push({ key, text }),
+      },
+    },
+  };
 }
 
 function readLog(port) {
@@ -144,13 +158,14 @@ test('a real guard holding the repo token verifies', async () => {
   try {
     const extension = await loadExtension(extensionDir({ port, dir: repoRoot }));
     const { pi, handlers, commands } = fakePi();
-    const { ctx, notes } = fakeContext();
+    const { ctx, notes, statuses } = fakeContext();
     extension(pi);
     await handlers.get('session_start')({}, ctx);
 
     const log = readLog(port);
     assert.match(log, /session_start: guard up \(verified\)/);
     assert.equal(notes.length, 0, 'a verified guard produces no notifications');
+    assert.deepEqual(statuses.at(-1), { key: 'llm-guard', text: 'llm-guard :' + port + ' up' });
 
     await commands.get('guard').handler('', ctx);
     assert.match(notes.at(-1).text, /verified=yes/);
@@ -204,4 +219,127 @@ test('the runtime log is user-only, including a log left 0644 by an older run', 
     await closeServer(squatted);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Stage 1: the port that pi-routes writes into models.json must be the port this extension starts on.
+test('the port follows the guard config when the extension config does not pin one', async () => {
+  const port = await freePort();
+  const guardDir = tmpDir('llm-guard-pi-guardcfg-');
+  fs.writeFileSync(path.join(guardDir, 'config.json'), JSON.stringify({ port, mode: 'mask' }));
+  fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  try {
+    const extension = await loadExtension(extensionDir({ port, dir: guardDir, omitPort: true }));
+    const { pi, handlers } = fakePi();
+    const { ctx } = fakeContext();
+    extension(pi);
+    await handlers.get('session_start')({}, ctx);
+
+    const log = readLog(port);
+    assert.doesNotMatch(log, /routing disabled/, 'the guard-config port must keep the routing gate open');
+    assert.match(log, new RegExp('session_start: guard down on :' + port));
+  } finally {
+    fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  }
+});
+
+test('routes pointing at another port are reported instead of silently not starting', async () => {
+  const port = await freePort();
+  const otherPort = await freePort();
+  fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  try {
+    const extension = await loadExtension(extensionDir({ port, dir: repoRoot, modelsPort: otherPort }));
+    const { pi, handlers } = fakePi();
+    const { ctx, notes } = fakeContext();
+    extension(pi);
+    await handlers.get('session_start')({}, ctx);
+
+    const log = readLog(port);
+    assert.match(log, new RegExp('routes point at :' + otherPort));
+    assert.equal(notes.some(n => n.level === 'error' && /models\.json указывает|models.json/.test(n.text)), true);
+  } finally {
+    fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  }
+});
+
+// Stage 2: /guard actions must work without leaving Pi.
+test('/guard setup reports config, routes and guard state', async () => {
+  const port = await freePort();
+  fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  try {
+    const extension = await loadExtension(extensionDir({ port, dir: repoRoot }));
+    const { pi, commands } = fakePi();
+    const { ctx, notes } = fakeContext();
+    extension(pi);
+    await commands.get('guard').handler('setup', ctx);
+
+    const text = notes.at(-1).text;
+    assert.equal(notes.at(-1).level, 'warning');
+    assert.match(text, /dir=/);
+    assert.match(text, new RegExp('port=' + port));
+    assert.match(text, /config=ok/);
+    assert.match(text, /guard=down/);
+  } finally {
+    fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  }
+});
+
+test('/guard on binds Pi providers to the guard port and /guard off restores them', async () => {
+  const port = await freePort();
+  const guardDir = tmpDir('llm-guard-pi-guardcfg-');
+  const guardConfig = path.join(guardDir, 'config.json');
+  fs.writeFileSync(guardConfig, JSON.stringify({
+    port,
+    mode: 'mask',
+    routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com', piProvider: 'deepseek' } },
+  }));
+  fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  try {
+    const ext = extensionDir({ port, dir: repoRoot, config: { guardConfig } });
+    const models = path.join(ext, 'models.json');
+    fs.writeFileSync(models, JSON.stringify({ providers: { deepseek: { baseUrl: 'https://api.deepseek.com' } } }));
+    const extension = await loadExtension(ext);
+    const { pi, commands } = fakePi();
+    const { ctx, notes } = fakeContext();
+    extension(pi);
+
+    await commands.get('guard').handler('on', ctx);
+    assert.match(notes.at(-1).text, /включены/);
+    assert.equal(JSON.parse(fs.readFileSync(models, 'utf8')).providers.deepseek.baseUrl, 'http://127.0.0.1:' + port + '/r/deepseek/v1');
+
+    await commands.get('guard').handler('off', ctx);
+    assert.match(notes.at(-1).text, /выключены/);
+    assert.equal(JSON.parse(fs.readFileSync(models, 'utf8')).providers.deepseek.baseUrl, 'https://api.deepseek.com');
+  } finally {
+    fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  }
+});
+
+// Pi documentation practice: a persistent footer status for state, notifications only for events.
+test('session status reflects the guard state and is cleared on shutdown', async () => {
+  const port = await freePort();
+  fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  try {
+    const extension = await loadExtension(extensionDir({ port, dir: repoRoot }));
+    const { pi, handlers } = fakePi();
+    const { ctx, statuses } = fakeContext();
+    extension(pi);
+    await handlers.get('session_start')({}, ctx);
+    assert.deepEqual(statuses.at(-1), { key: 'llm-guard', text: 'llm-guard :' + port + ' down' });
+
+    await handlers.get('session_shutdown')({ reason: 'quit' }, ctx);
+    assert.deepEqual(statuses.at(-1), { key: 'llm-guard', text: undefined });
+  } finally {
+    fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  }
+});
+
+test('/guard offers TAB completion for its subcommands', async () => {
+  const port = await freePort();
+  const extension = await loadExtension(extensionDir({ port, dir: repoRoot }));
+  const { pi, commands } = fakePi();
+  extension(pi);
+  const completion = commands.get('guard').getArgumentCompletions;
+  assert.deepEqual(completion('re'), [{ value: 'restart', label: 'restart' }]);
+  assert.deepEqual(completion('').map(item => item.value), ['status', 'setup', 'on', 'off', 'restart']);
+  assert.equal(completion('zzz'), null);
 });

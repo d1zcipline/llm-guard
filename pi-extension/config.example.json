@@ -1,5 +1,4 @@
 {
-  "port": 8788,
-  "manage": true,
-  "auditFile": "audit-pi-8788.jsonl"
+  "_comment": "dir defaults to the parent of the extension's real path; port defaults to <dir>/config.json.port (8788 only if the guard config is unreadable). Set port only for a separate second instance.",
+  "manage": true
 }

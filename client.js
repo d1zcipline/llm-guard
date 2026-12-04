@@ -12,7 +12,12 @@ window.__ModuleLoader__.load({
       step1: '1. Install: Plugins → Add plugin → this package directory. DSH writes the profile itself.',
       step2: '2. Config: copy config.example.json to config.json in the package (or set the path below). Keep the default upstreams or set your gateway.',
       step3: '3. Routes: Settings → Models → provider → Edit → Customized settings → Base URL: Anthropic protocol → http://127.0.0.1:8787, OpenAI-compatible (api openai-completions) → http://127.0.0.1:8787/v1. OAuth routes are not proxied.',
-      step4: '4. Verify: make health from the package directory (liveness); commands/canary-run.md proves masking.',
+      step4: '4. Verify: make health (liveness), make doctor (full diagnosis), make canary (proves masking without API keys).',
+      copyHint: 'Copy a Base URL and paste it into the provider route (the port is config.json port, 8787 by default):',
+      copyAnthropic: 'Copy Anthropic URL',
+      copyOpenai: 'Copy OpenAI-compatible URL',
+      copied: 'Copied.',
+      copyManual: 'Clipboard is unavailable; select the URL manually.',
       warnTitle: 'Keep in mind',
       warn1: 'Plugin off + route overrides left in place = requests fail (fail-closed). Keep a manual instance (make start) or remove the overrides.',
       warn2: 'Config changes need a proxy restart; the vault is cleared and old placeholders are not restored.',
@@ -35,7 +40,12 @@ window.__ModuleLoader__.load({
       step1: '1. Установка: Плагины → Добавить плагин → директория этого пакета. DSH сам пишет профиль.',
       step2: '2. Конфиг: скопируйте config.example.json в config.json в каталоге пакета (или задайте путь ниже). Оставьте дефолтные upstreams или укажите свой шлюз.',
       step3: '3. Маршруты: Настройки → Модели → провайдер → Изменить → Индивидуальные настройки → Базовый URL: протокол Anthropic → http://127.0.0.1:8787, OpenAI-совместимый (api openai-completions) → http://127.0.0.1:8787/v1. OAuth-маршруты через прокси не идут.',
-      step4: '4. Проверка: make health из каталога пакета («жив»); маскирование доказывает commands/canary-run.md.',
+      step4: '4. Проверка: make health («жив»), make doctor (полный диагноз), make canary (доказывает маскирование без ключей).',
+      copyHint: 'Скопируйте Base URL и вставьте в маршрут провайдера (порт — из config.json, по умолчанию 8787):',
+      copyAnthropic: 'Копировать Anthropic URL',
+      copyOpenai: 'Копировать OpenAI URL',
+      copied: 'Скопировано.',
+      copyManual: 'Буфер обмена недоступен; выделите URL вручную.',
       warnTitle: 'Важно',
       warn1: 'Выключенный плагин + оставленные override маршрутов = запросы падают (fail-closed). Держите ручной экземпляр (make start) или уберите override.',
       warn2: 'Смена конфига требует рестарта прокси; vault очищается, старые placeholder\'ы не восстановятся.',
@@ -73,8 +83,17 @@ window.__ModuleLoader__.load({
       const current = snap.status === 'ready' ? (snap.value && snap.value.configPath) || '' : '';
       const [draft, setDraft] = useState(current);
       const [note, setNote] = useState(null);
+      const [copyNote, setCopyNote] = useState(null);
       const [busy, setBusy] = useState(false);
       useEffect(() => { setDraft(current); }, [current]);
+      const copy = async url => {
+        try {
+          await navigator.clipboard.writeText(url);
+          setCopyNote(t('copied'));
+        } catch {
+          setCopyNote(t('copyManual'));
+        }
+      };
       const write = async op => {
         setBusy(true); setNote(null);
         try {
@@ -92,7 +111,12 @@ window.__ModuleLoader__.load({
         h('div', { className: 'lg-card' },
           h('div', { className: 'lg-h' }, t('setupTitle')),
           h('ul', { className: 'lg-list' },
-            h('li', null, t('step1')), h('li', null, t('step2')), h('li', null, t('step3')), h('li', null, t('step4')))),
+            h('li', null, t('step1')), h('li', null, t('step2')), h('li', null, t('step3')), h('li', null, t('step4'))),
+          h('div', { className: 'lg-row' },
+            h('span', { className: 'lg-cap' }, t('copyHint')),
+            h('button', { className: 'lg-btn lg-btn-ghost', title: 'http://127.0.0.1:8787', onClick: () => copy('http://127.0.0.1:8787') }, t('copyAnthropic')),
+            h('button', { className: 'lg-btn lg-btn-ghost', title: 'http://127.0.0.1:8787/v1', onClick: () => copy('http://127.0.0.1:8787/v1') }, t('copyOpenai')),
+            copyNote ? h('span', { className: 'lg-cap', role: 'status' }, copyNote) : null)),
         h('div', { className: 'lg-card' },
           h('div', { className: 'lg-h' }, t('warnTitle')),
           h('ul', { className: 'lg-list lg-dim' },

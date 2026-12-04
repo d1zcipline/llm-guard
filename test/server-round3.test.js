@@ -295,7 +295,7 @@ test('health: exactly ok/guard/version/mode, no vaultSize', async () => {
   try {
     const res = await fetch('http://' + HOST + ':' + proxy.port + '/');
     const body = await res.json();
-    assert.deepEqual(Object.keys(body).sort(), ['guard', 'mode', 'ok', 'version']);
+    assert.deepEqual(Object.keys(body).sort(), ['configHash', 'guard', 'mode', 'ok', 'version']);
     assert.equal(body.ok, true);
     assert.equal(body.guard, 'llm-guard');
     assert.equal(body.mode, 'mask');

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadConfig, normalizeConfig, isLoopbackHostname, guardTokenPath, readGuardToken, guardAuthProof, ROUTE_NAME_RE } from './config.js';
+import { loadConfig, normalizeConfig, isLoopbackHostname, guardTokenPath, readGuardToken, guardAuthProof, configHashOf, ROUTE_NAME_RE } from './config.js';
 import { Vault } from './vault.js';
 import { maskOpenAIRequest, maskAnthropicRequest, restoreOpenAIResponse, restoreAnthropicResponse } from './mask.js';
 import { restoreText } from './detect.js';
@@ -408,7 +408,7 @@ export async function startServer(cfg, opts = {}) {
         return json(res, 400, { error: { message: 'encoded path not allowed by guard' } });
       }
       if (req.method === 'GET' && p === '/') {
-        const body = { ok: true, guard: 'llm-guard', version: pkg.version, mode: cfg.mode };
+        const body = { ok: true, guard: 'llm-guard', version: pkg.version, mode: cfg.mode, configHash: configHashOf(cfg) };
         // A2 challenge-response: the caller proves it read the same token file; only the HMAC proof is returned.
         const challenge = req.headers['x-guard-challenge'];
         if (typeof challenge === 'string' && GUARD_CHALLENGE_RE.test(challenge)) body.authProof = guardAuthProof(guardToken, challenge);

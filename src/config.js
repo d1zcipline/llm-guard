@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { createHmac } from 'node:crypto';
+import { createHmac, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { RULES } from './rules.js';
@@ -22,6 +22,17 @@ export function readGuardToken(file = guardTokenPath) {
 // Challenge-response proof (A2): a process squatting on the port sees the nonce but cannot compute this without the token.
 export function guardAuthProof(token, challenge) {
   return createHmac('sha256', token).update(challenge).digest('hex');
+}
+
+// Fingerprint of the normalized config: health carries it so doctor can tell "this file was edited after the proxy
+// started" apart from "the proxy is configured this way". Key order must not matter (a formatter is not a change).
+export function configHashOf(cfg) {
+  const stable = value => {
+    if (Array.isArray(value)) return value.map(stable);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k => [k, stable(value[k])]));
+    return value;
+  };
+  return createHash('sha256').update(JSON.stringify(stable(cfg ?? null))).digest('hex').slice(0, 16);
 }
 
 const BLOCK_TYPES = new Set([ ...RULES.map(r => r.type), 'PRIVATE_KEY', 'ENTROPY', 'SECRET' ]);

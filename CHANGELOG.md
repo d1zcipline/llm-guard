@@ -3,6 +3,44 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [2.7.0] — 2026-12-04
+Pi-extension приведён к документированному контракту расширений Pi (`docs/extensions.md`, `docs/packages.md`). Приёмка — `make test`: **368/368 pass, 0 fail, 0 skip**.
+
+### Added
+- **Manifest `pi.extensions`** в корневом `package.json` и режим `make pi-install --package` (`--pi <binary>`): установка через `pi install <repo>` в `settings.json` без symlink; откат — `pi remove <repo>`. Проверено на Pi 1.8.0 (`pi install --local` в temp-директории).
+- **Футер Pi**: `ctx.ui.setStatus('llm-guard', …)` показывает `up|unverified|down` и очищается на `session_shutdown`; `notify` остаётся только для событий.
+- **TAB-дополнение** подкоманд `/guard` (`getArgumentCompletions`).
+
+### Changed
+- Factory и контексты типизированы `ExtensionAPI`/`ExtensionContext`/`ExtensionCommandContext` (type-only импорт: host-provided, zero-dep).
+- `/guard on|off` запускает `pi-routes.mjs` асинхронным `execFile` вместо `spawnSync` — TUI больше не блокируется.
+- `agent_start` сначала проверяет health и не трогает живой guard.
+- Версия 2.7.0 (`package.json`, health `version`).
+
+### Tests
+- +7 тестов (361 → 368): футер и TAB-дополнение в `extension-auth.test.ts`, `--package`-режим installer'а и предупреждения о двойной установке в `install.test.js`.
+
+## [2.6.0] — 2026-12-04
+UX установки и настройки в DSH и Pi (этапы 1–7 `docs/plan-ux.md`). Приёмка — `make test`: **361/361 pass, 0 fail, 0 skip**.
+
+### Added
+- **`make pi-install` / `make pi-uninstall`** (`scripts/pi-install.mjs`): идемпотентный symlink расширения, проверка `config.json`/`models.json`, генерация `pi-extension/config.json` без зафиксированного порта; отказ от чужой директории и чужого symlink; `--dry-run`.
+- **`/guard setup|on|off|restart`**: диагноз установки, переключение маршрутов Pi без терминала (через `scripts/pi-routes.mjs`) и рестарт после правки `config.json`.
+- **`make doctor`** (`scripts/doctor.mjs`): конфиг, health с challenge-response, маршруты DSH-профиля и Pi, находки с рецептами; `--json`, `--no-dsh`, exit ≠ 0 при `severity=error`.
+- **config drift**: health отдаёт `configHash` (fingerprint нормализованного конфига), `doctorFindings` — находка `config-drift`, если `config.json` изменён после старта.
+- **`make canary`** (`scripts/canary.mjs`): маскирование и restore без ключей на обоих протоколах, включая SSE-порядок.
+- **`make setup`** (`scripts/setup.mjs`): запись `config.json` только после валидации, backup 0600, незаданные флаги не стирают текущие настройки.
+- DSH-страница: кнопки «Скопировать Base URL» для обоих протоколов; шаг проверки ссылается на `make doctor`/`make canary`.
+- `INSTALL.md` — короткий путь установки для DSH и Pi.
+
+### Changed
+- **Pi-extension, порт**: явный `port` расширения → `port` из `<dir>/config.json` → 8788; расхождение с `/r/`-маршрутом в `models.json` показывается ошибкой. Новый ключ `guardConfig`.
+- `probeGuard`/`probeGuardWithRetry` вынесены в `src/probe.js`, `doctorFindings` — в `src/doctor.js`; плагин, CLI и тесты используют один код.
+- Версия 2.6.0 (`package.json`, health `version`).
+
+### Tests
+- +24 теста (337 → 361): `pi-extension/test/install.test.js`, порт/`/guard` кейсы в `extension-auth.test.ts`, `test/doctor.test.js`, `test/canary.test.js`, `test/setup.test.js`.
+
 ## [2.5.0] — 2026-12-04
 Закрытие находок аудита 2026-12-04 (G1–G6). Приёмка — `make test`: **337/337 pass, 0 fail, 0 skip**.
 
