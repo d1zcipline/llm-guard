@@ -32,7 +32,7 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 ```
 make start            # слушает 127.0.0.1:8787 (config.port), foreground; остановить — Ctrl+C
 make health           # проверка (при другом port: make health PORT=8788)
-make test             # все 272 теста; make quick — быстрая юнит-петля
+make test             # все 315 тестов; make quick — быстрая юнит-петля
 ```
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
 
@@ -75,4 +75,4 @@ ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/llm-guard
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты; энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-272 теста (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+315 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.

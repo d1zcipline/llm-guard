@@ -215,6 +215,7 @@ test('pi-routes helper applies routes and restores direct endpoints', () => {
   assert.equal(applied.status, 0, applied.stderr);
   const proxied = JSON.parse(fs.readFileSync(models, 'utf8'));
   assert.equal(proxied.providers.deepseek.baseUrl, 'http://127.0.0.1:8787/r/deepseek/v1');
+  assert.equal(fs.statSync(models + '.guard-backup').mode & 0o777, 0o600, 'backup is not world-readable');
   assert.ok(fs.existsSync(state));
   const off = run('off');
   assert.equal(off.status, 0, off.stderr);
@@ -254,6 +255,7 @@ test('config: routes are validated and trailing slashes normalized', () => {
   assert.throws(() => normalizeConfig(baseConfig({ routes: { a: { protocol: 'grpc', baseURL: 'https://example.com' } } })), /protocol/);
   assert.throws(() => normalizeConfig(baseConfig({ routes: { a: { protocol: 'openai', baseURL: 'ftp://example.com' } } })), /http/);
   assert.throws(() => normalizeConfig(baseConfig({ routes: { a: { protocol: 'openai', baseURL: 'https://example.com', piProvider: '' } } })), /piProvider/);
+  assert.throws(() => normalizeConfig(baseConfig({ maxInFlightBytes: 0 })), /maxInFlightBytes/);
   const normalized = normalizeConfig(baseConfig({ routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com/' } } }));
   assert.equal(normalized.routes.deepseek.baseURL, 'https://api.deepseek.com');
 });

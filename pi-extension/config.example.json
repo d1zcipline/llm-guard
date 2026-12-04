@@ -1,4 +1,5 @@
 {
   "port": 8788,
-  "manage": true
+  "manage": true,
+  "auditFile": "audit-pi-8788.jsonl"
 }

@@ -14,5 +14,6 @@
   "allowlist": [],
   "blockTypes": [],
   "maxBodyBytes": 33554432,
+  "maxInFlightBytes": 268435456,
   "upstreamTimeoutMs": 300000
 }

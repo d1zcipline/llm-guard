@@ -52,11 +52,25 @@ const PROTOCOL_ENUMS = new Map([
   ['service_tier', new Set(['auto', 'default', 'flex', 'priority', 'scale'])],
   ['voice', new Set(['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse'])],
 ]);
-const protocolValue = (k, v) => {
-  const enums = PROTOCOL_ENUMS.get(k);
-  if (enums) return typeof v === 'string' && enums.has(v);
-  return PROTOCOL_VALUE_KEYS.has(k) && (typeof v === 'string' || (Array.isArray(v) && v.every(x => typeof x === 'string')));
-};
+// Protocol slots must stay protocol slots, but an invalid value can still carry a token-shaped secret.
+// Only high-confidence credential shapes are forced through masking; ordinary/new enum values stay untouched.
+const STRONG_PROTOCOL_TYPES = new Set(['AWS', 'OPENAI', 'ANTHROPIC', 'GITHUB', 'GITLAB', 'SLACK', 'STRIPE', 'GOOGLE', 'JWT', 'PRIVATE_KEY']);
+const STRONG_PROTOCOL_PREFILTER = /(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA|sk-ant-|sk-|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|(?:sk|rk|pk)_(?:live|test)_|AIza|eyJ|-----BEGIN )/;
+function hasStrongProtocolSecret(value, vault, cfg) {
+  if (typeof value !== 'string' || value.length < 8 || !STRONG_PROTOCOL_PREFILTER.test(value)) return false;
+  try { return findSpans(value, vault, cfg).some(s => STRONG_PROTOCOL_TYPES.has(s.type)); }
+  catch { return true; } // detector limit: fail closed rather than let the value through
+}
+function protocolValueFn(vault, cfg) {
+  return (k, v) => {
+    const enums = PROTOCOL_ENUMS.get(k);
+    if (enums) return typeof v === 'string' && enums.has(v);
+    if (!PROTOCOL_VALUE_KEYS.has(k)) return false;
+    if (typeof v === 'string') return !hasStrongProtocolSecret(v, vault, cfg);
+    if (Array.isArray(v) && v.every(x => typeof x === 'string')) return !v.some(x => hasStrongProtocolSecret(x, vault, cfg));
+    return false;
+  };
+}
 
 // Fixed tool/schema keywords name protocol slots; maskKey must not rename them or the provider rejects the schema.
 const STRUCTURAL_KEYS = new Set([
@@ -102,7 +116,7 @@ function maskKey(key, vault, cfg, det) {
 }
 
 // replacing string literal contents keeps numbers, key order and duplicate keys byte-identical; parse/stringify would round 19-digit ids and turn 1e400 into null
-function transformJsonStrings(raw, fn) {
+function transformJsonStrings(raw, fn, keyFn = null) {
   let out = '';
   let i = 0;
   while (i < raw.length) {
@@ -113,18 +127,25 @@ function transformJsonStrings(raw, fn) {
     const inner = raw.slice(i + 1, j);
     let value;
     try { value = JSON.parse('"' + inner + '"'); } catch { out += raw.slice(i, j + 1); i = j + 1; continue; }
-    const next = fn(value);
+    // A quote followed by ':' is an object key. Tool-argument keys are usually schema names, but a
+    // secret-shaped key must not reach the provider unmasked either (audit S3).
+    let after = j + 1;
+    while (after < raw.length && /\s/.test(raw[after])) after++;
+    const isKey = after < raw.length && raw[after] === ':';
+    const next = isKey && keyFn ? keyFn(value) : fn(value);
     out += '"' + (next === value ? inner : JSON.stringify(next).slice(1, -1)) + '"';
     i = j + 1;
   }
   return out;
 }
 function maskArgs(raw, vault, cfg, det) {
-  try { JSON.parse(raw); return transformJsonStrings(raw, s => maskText(s, vault, cfg, det)); }
+  const keyMask = s => maskKey(s, vault, cfg, det);
+  try { JSON.parse(raw); return transformJsonStrings(raw, s => maskText(s, vault, cfg, det), keyMask); }
   catch { return maskText(raw, vault, cfg, det); }
 }
 function restoreArgs(raw, vault) {
-  try { JSON.parse(raw); return transformJsonStrings(raw, s => restoreText(s, vault)); }
+  const restore = s => restoreText(s, vault);
+  try { JSON.parse(raw); return transformJsonStrings(raw, restore, restore); }
   catch { return restoreText(raw, vault); }
 }
 const maskStr = (s, vault, cfg, det) => typeof s === 'string' ? maskText(s, vault, cfg, det) : s;
@@ -135,13 +156,14 @@ const OPENAI_MSG_FIELDS = new Set(['content', 'reasoning_content', 'refusal', 'n
 export function maskOpenAIRequest(body, vault, cfg, det) {
   const b = structuredClone(body);
   const mask = s => maskText(s, vault, cfg, det);
+  const protocolSkip = protocolValueFn(vault, cfg);
   for (const msg of Array.isArray(b.messages) ? b.messages : []) {
     // client junk (null/5/'x') is server.js's 400 to reject; masking must stay total instead of throwing (R2-CORE-10)
     if (!msg || typeof msg !== 'object') continue;
     const c = msg.content;
     if (typeof c === 'string') msg.content = mask(c);
-    else if (Array.isArray(c)) msg.content = c.map(part => mapLeavesGuarded(part, mask, null, [], null, protocolValue));
-    else if (c && typeof c === 'object') msg.content = mapLeavesGuarded(c, mask, null, [], null, protocolValue);
+    else if (Array.isArray(c)) msg.content = c.map(part => mapLeavesGuarded(part, mask, null, [], null, protocolSkip));
+    else if (c && typeof c === 'object') msg.content = mapLeavesGuarded(c, mask, null, [], null, protocolSkip);
     msg.reasoning_content = maskStr(msg.reasoning_content, vault, cfg, det);
     msg.refusal = maskStr(msg.refusal, vault, cfg, det);
     msg.name = maskStr(msg.name, vault, cfg, det);
@@ -154,14 +176,14 @@ export function maskOpenAIRequest(body, vault, cfg, det) {
     }
     if (typeof msg.tool_call_id === 'string') msg.tool_call_id = maskText(msg.tool_call_id, vault, cfg, det);
     // unknown message-level fields (annotations, extensions) are masked generically; binary payloads are skipped by the walker
-    for (const [k, v] of Object.entries(msg)) if (!OPENAI_MSG_FIELDS.has(k)) defineOwn(msg, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, null, [], null, protocolValue));
+    for (const [k, v] of Object.entries(msg)) if (!OPENAI_MSG_FIELDS.has(k)) defineOwn(msg, k, protocolSkip(k, v) ? v : mapLeavesGuarded(v, mask, null, [], null, protocolSkip));
   }
   for (const [k, v] of Object.entries(b)) {
     if (k === 'messages') continue;
     if (k === 'metadata') { defineOwn(b, k, mapLeaves(v, mask, true)); continue; }
     // schema subtrees may carry secrets as property names; everywhere else keys stay untouched (R2-CORE-09)
     const keyFn = k === 'tools' || k === 'functions' || k === 'response_format' ? k2 => maskKey(k2, vault, cfg, det) : null;
-    defineOwn(b, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, keyFn, [], null, protocolValue));
+    defineOwn(b, k, protocolSkip(k, v) ? v : mapLeavesGuarded(v, mask, keyFn, [], null, protocolSkip));
   }
   return b;
 }
@@ -169,31 +191,32 @@ export function maskOpenAIRequest(body, vault, cfg, det) {
 export function maskAnthropicRequest(body, vault, cfg, det) {
   const b = structuredClone(body);
   const mask = s => maskText(s, vault, cfg, det);
+  const protocolSkip = protocolValueFn(vault, cfg);
   const maskBlock = block => {
     if (!block || typeof block !== 'object') return block;
     if (block.type === 'tool_use' && block.input && typeof block.input === 'object') {
       // tool_use.input keys are parameter names echoed in the response, so they get high-confidence key masking too (R2-CORE-09)
       const { input, ...rest } = block;
-      return { ...mapLeavesGuarded(rest, mask, null, [], null, protocolValue), input: mapLeavesGuarded(input, mask, k => maskKey(k, vault, cfg, det)) };
+      return { ...mapLeavesGuarded(rest, mask, null, [], null, protocolSkip), input: mapLeavesGuarded(input, mask, k => maskKey(k, vault, cfg, det)) };
     }
-    return mapLeavesGuarded(block, mask, null, [], null, protocolValue);
+    return mapLeavesGuarded(block, mask, null, [], null, protocolSkip);
   };
   const maskContent = c => {
     if (typeof c === 'string') return mask(c);
     if (Array.isArray(c)) return c.map(maskBlock);
-    return mapLeavesGuarded(c, mask, null, [], null, protocolValue);
+    return mapLeavesGuarded(c, mask, null, [], null, protocolSkip);
   };
   if (b.system !== undefined) b.system = maskContent(b.system);
   for (const msg of Array.isArray(b.messages) ? b.messages : []) {
     if (!msg || typeof msg !== 'object') continue;
     msg.content = maskContent(msg.content);
-    for (const [k, v] of Object.entries(msg)) if (k !== 'content') defineOwn(msg, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, null, [], null, protocolValue));
+    for (const [k, v] of Object.entries(msg)) if (k !== 'content') defineOwn(msg, k, protocolSkip(k, v) ? v : mapLeavesGuarded(v, mask, null, [], null, protocolSkip));
   }
   for (const [k, v] of Object.entries(b)) {
     if (k === 'system' || k === 'messages') continue;
     if (k === 'metadata') { defineOwn(b, k, mapLeaves(v, mask, true)); continue; }
     const keyFn = k === 'tools' || k === 'output_format' ? k2 => maskKey(k2, vault, cfg, det) : null;
-    defineOwn(b, k, protocolValue(k, v) ? v : mapLeavesGuarded(v, mask, keyFn, [], null, protocolValue));
+    defineOwn(b, k, protocolSkip(k, v) ? v : mapLeavesGuarded(v, mask, keyFn, [], null, protocolSkip));
   }
   return b;
 }

@@ -129,7 +129,9 @@ async function startIfNeeded() {
     fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
     const fd = fs.openSync(logFile, 'a');
     log('starting ' + guardDir + ' on ' + port);
-    const child = spawn(config.node || process.execPath, ['src/server.js', '--port', String(port)], {
+    // Separate audit file from DSH's guard: two writers and a 10MB rotation race otherwise corrupt the log.
+    const auditFile = config.auditFile ? path.resolve(guardDir, config.auditFile) : path.join(guardDir, 'audit-pi-' + port + '.jsonl');
+    const child = spawn(config.node || process.execPath, ['src/server.js', '--port', String(port), '--audit-file', auditFile], {
       cwd: guardDir,
       detached: true,
       stdio: ['ignore', fd, fd],

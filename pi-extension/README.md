@@ -14,7 +14,7 @@ Install (global, auto-discovered):
 ln -s /Users/wld/Documents/dsh-workspace/sandbox/llm-guard/pi-extension ~/.pi/agent/extensions/llm-guard
 ```
 
-Config: `config.json` (`dir`, `port`, optional `node`, `manage`, `models`, timeouts).
+Config: `config.json` (`dir`, `port`, optional `node`, `manage`, `models`, `auditFile`, timeouts). The managed guard gets its own `audit-pi-<port>.jsonl` by default, so it never rotates DSH's `audit.jsonl`.
 ## Native Pi API only
 
 The extension uses the public extension contract: `export default function (pi)`, `pi.on('session_start' | 'agent_start' | 'session_shutdown')`, `pi.registerCommand()`, `ctx.hasUI`, `ctx.ui.notify`. It does not import Pi internals, patch the `pi` binary, or wrap the TUI.

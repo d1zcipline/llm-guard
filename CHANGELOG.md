@@ -3,6 +3,30 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [2.4.2] — 2026-12-03
+Закрытие остатков аудита S5/S9/S11. `make test`: **315/315 pass, 0 fail, 0 skip**.
+
+### Security
+- **S5 — audit rotation**: `node src/server.js --audit-file <path>`; Pi-extension пишет свой `audit-pi-<port>.jsonl`, DSH остаётся на `audit.jsonl`. Два писателя больше не гоняют ротацию одного файла.
+- **S9 — override state**: `writeState` делает `chmod 0600` и для уже существующего `.guard-overrides.json`.
+- **S11 — HTTP timeouts**: `headersTimeout` 30s, `requestTimeout` 60s, `keepAliveTimeout` 5s вместо дефолтов Node.
+
+### Changed
+- Версия 2.4.2 (`package.json`, health `version`).
+## [2.4.1] — 2026-12-03
+Закрытие находок аудита S2–S4. Приёмка — `make test`: **315/315 pass, 0 fail, 0 skip**.
+
+### Security
+- **S2 — protocol-слоты**: `role`, `type`, `object`, `finish_reason`, `status`, `modality`, `modalities`, `reasoning_effort`, `truncation`, `tool_choice`, `encoding_format`, `detail` больше не пропускают token-shaped секреты. Валидные/новые protocol-значения по-прежнему не маскируются (vault-poisoning не ломает запросы); для значений с префиксами AWS/OpenAI/Anthropic/GitHub/GitLab/Slack/Stripe/Google/JWT/PEM выполняется high-confidence детект. Остаток: явные `secretFiles` без rule-формы в protocol-слоте не маскируются — осознанно, чтобы не сломать enum.
+- **S3 — tool-arg keys**: ключи объектов в OpenAI `function_call.arguments`/`tool_calls[].function.arguments` проходят `maskKey` (high-confidence), значения — как раньше; `restoreArgs` восстанавливает и ключи, и значения. Обычные имена параметров не трогаются.
+- **S4 — память**: новый `maxInFlightBytes` (256 MiB, cap 8 GiB) — общий бюджет тел запросов в обработке; сверх бюджета 503 `too many in-flight request bytes`. Concurrency сам по себе больше не позволяет 128×32 MiB.
+- **S1 (сопутствующее)**: `pi-routes.mjs` ставит `0600` на `models.json.guard-backup`; exposed `models.json.bak-*` с ключом получил `chmod 600`.
+
+### Changed
+- Версия 2.4.1 (`package.json`, health `version`).
+
+### Tests
+- +5 тестов (310 → 315): `test/mask-security.test.js` — protocol-слоты OpenAI/Anthropic и tool-arg keys/restore; `test/server-budget.test.js` — aggregate 503.
 ## [2.4.0] — 2026-12-03
 Именованные upstream-маршруты: один прокси обслуживает несколько провайдеров, клиент выбирает нужный маршрут путём `/r/<name>/...`. Приёмка — `make test`: **310/310 pass, 0 fail, 0 skip**; живые вызовы Pi на DeepSeek и Qwen через прокси (DeepSeek — ответ, Qwen — 429 upstream, т.е. маршрут дошёл до провайдера).
 

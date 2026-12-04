@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 
 // Which provider routes point at the guard. configs: live row configs [{id, config, override}].
 export function routeSummary(configs, port) {
@@ -50,7 +50,11 @@ function readState(file) {
   catch { throw new Error('llm-guard: override state is corrupt: ' + file); }
 }
 
-function writeState(file, state) { writeFileSync(file, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 }); }
+function writeState(file, state) {
+  writeFileSync(file, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+  // mode only applies on create; tighten a pre-existing 0644 state from older builds too.
+  chmodSync(file, 0o600);
+}
 
 // Point the planned routes at the guard through the profile config editor, saving previous values for restore.
 // State is written before the edits so a failed edit still leaves a restore path.

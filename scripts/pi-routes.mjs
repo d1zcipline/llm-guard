@@ -94,6 +94,8 @@ function guardedProviders(config, opts) {
 function backupOnce(modelsPath) {
   const backup = modelsPath + '.guard-backup';
   if (!fs.existsSync(backup)) fs.copyFileSync(modelsPath, backup);
+  // copyFileSync keeps the source mode: a 0644 models.json with an apiKey must not leave a readable copy.
+  fs.chmodSync(backup, 0o600);
   return backup;
 }
 

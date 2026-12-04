@@ -61,7 +61,7 @@ function relayHeaders(up) {
   return h;
 }
 
-function readBody(req, cap, timeoutMs) {
+function readBody(req, cap, timeoutMs, budget) {
   return new Promise((resolve, reject) => {
     const cl = Number(req.headers['content-length']);
     // Reject promptly: without this a 100 MB Content-Length with one sent byte hangs until Node's request timeout
@@ -70,16 +70,35 @@ function readBody(req, cap, timeoutMs) {
     let n = 0;
     let over = false;
     let done = false;
+    let held = 0;
+    let reservedLength = false;
+    const budgetError = () => Object.assign(new Error('in-flight body budget exceeded'), { status: 503, code: 'BODY_BUDGET' });
+    const hold = bytes => {
+      if (!budget || bytes <= 0) return true;
+      if (!budget.reserve(bytes)) return false;
+      held += bytes;
+      req._guardBodyHeld = held;
+      return true;
+    };
+    if (Number.isFinite(cl)) {
+      if (!hold(cl)) return reject(budgetError());
+      reservedLength = true;
+    }
     const finish = (fn, arg) => { if (done) return; done = true; clearTimeout(timer); fn(arg); };
     // The handler writes the 408 before the socket is destroyed; destroying here would turn it into ECONNRESET.
     const timer = setTimeout(() => { if (done) return; done = true; over = true; reject(Object.assign(new Error('request body timeout'), { status: 408 })); }, timeoutMs);
     req.on('data', c => {
       if (over) return; // keep draining so the 413 response can still be delivered
+      if (!reservedLength && !hold(c.length)) { over = true; finish(reject, budgetError()); return; }
       n += c.length;
       if (n > cap) { over = true; finish(reject, Object.assign(new Error('body too large'), { status: 413 })); return; }
       chunks.push(c);
     });
-    req.on('end', () => finish(resolve, Buffer.concat(chunks)));
+    req.on('end', () => {
+      // A short body with a declared Content-Length must release the over-reservation before masking/upstream work.
+      if (reservedLength && held > n) { budget.release(held - n); held = n; req._guardBodyHeld = held; }
+      finish(resolve, Buffer.concat(chunks));
+    });
     req.on('error', e => finish(reject, e));
   });
 }
@@ -325,7 +344,7 @@ export async function startServer(cfg, opts = {}) {
   }
 
   async function passthroughTo(req, res, url, base, kind, route, pathname = url.pathname) {
-    const bodyBuf = await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs);
+    const bodyBuf = await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs, bodyBudget);
     const headers = fwdHeaders(req);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), cfg.upstreamTimeoutMs);
@@ -358,6 +377,16 @@ export async function startServer(cfg, opts = {}) {
   }
 
   let active = 0;
+  let inFlightBytes = 0;
+  // Aggregate request-body budget: concurrency alone does not bound memory when each body is up to maxBodyBytes.
+  const bodyBudget = {
+    reserve(bytes) {
+      if (inFlightBytes + bytes > cfg.maxInFlightBytes) return false;
+      inFlightBytes += bytes;
+      return true;
+    },
+    release(bytes) { inFlightBytes = Math.max(0, inFlightBytes - bytes); },
+  };
   const server = http.createServer(async (req, res) => {
     if (active >= cfg.maxConcurrentRequests) {
       safeLog({ dir: 'req', rejected: 503 });
@@ -451,17 +480,21 @@ export async function startServer(cfg, opts = {}) {
       }
       if (req.method === 'POST' && p === '/v1/chat/completions') {
         if (route && route.protocol !== 'openai') return mismatch('openai');
-        return await pipeline('openai', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs), upstream);
+        return await pipeline('openai', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs, bodyBudget), upstream);
       }
       if (req.method === 'POST' && p === '/v1/messages') {
         if (route && route.protocol !== 'anthropic') return mismatch('anthropic');
-        return await pipeline('anthropic', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs), upstream);
+        return await pipeline('anthropic', req, res, await readBody(req, cfg.maxBodyBytes, cfg.bodyTimeoutMs, bodyBudget), upstream);
       }
       if (req.method === 'POST') { safeLog({ dir: 'req', rejected: 403 }); return json(res, 403, { error: { message: 'path not allowed by guard' } }); }
       safeLog({ dir: 'req', rejected: 404 });
       return json(res, 404, { error: { message: 'not found' } });
     } catch (e) {
       const status = e.status || 500;
+      if (status === 503 && e.code === 'BODY_BUDGET') {
+        safeLog({ dir: 'req', rejected: 503 });
+        return json(res, 503, { error: { message: 'too many in-flight request bytes' } });
+      }
       if (status === 413 || status === 408) {
         // respond first: destroying the socket before the flush turns the status into ECONNRESET
         safeLog({ dir: 'req', rejected: status });
@@ -473,10 +506,16 @@ export async function startServer(cfg, opts = {}) {
       if (!res.headersSent) json(res, status, { error: { message: 'guard internal error' } });
       else res.end();
     } finally {
+      const held = req._guardBodyHeld || 0;
+      if (held) { bodyBudget.release(held); req._guardBodyHeld = 0; }
       active--;
     }
   });
 
+  // Explicit slowloris bounds: Node defaults (60s/300s) are longer than this proxy needs.
+  server.headersTimeout = 30000;
+  server.requestTimeout = 60000;
+  server.keepAliveTimeout = 5000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(cfg.port ?? 8787, '127.0.0.1', resolve); });
   return { server, port: server.address().port, vault, close: () => new Promise(r => { server.close(r); server.closeAllConnections?.(); }) };
 }
@@ -486,10 +525,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const args = process.argv.slice(2);
   let file;
   let port;
+  let auditFile;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--port') {
       port = Number(args[++i]);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('--port must be an integer 1..65535');
+    } else if (args[i] === '--audit-file') {
+      auditFile = args[++i];
+      if (!auditFile) throw new Error('--audit-file needs a path');
     } else if (!file) {
       file = args[i];
     } else {
@@ -498,6 +541,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const cfg = loadConfig(file);
   if (port !== undefined) cfg.port = port;
+  if (auditFile !== undefined) cfg.auditFile = path.resolve(auditFile);
   const { port: bound } = await startServer(cfg);
   process.stdout.write(`llm-guard listening on 127.0.0.1:${bound} mode=${cfg.mode}\n`);
 }

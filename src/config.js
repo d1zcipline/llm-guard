@@ -30,6 +30,8 @@ const BLOCK_TYPES = new Set([ ...RULES.map(r => r.type), 'PRIVATE_KEY', 'ENTROPY
 const MAX_BODY_BYTES = 256 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 512 * 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS = 4096;
+// Aggregate in-flight request-body budget: concurrency alone does not bound memory (audit S4).
+const MAX_IN_FLIGHT_BYTES = 8 * 1024 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const warnedInsecure = new Set();
 
@@ -38,7 +40,7 @@ const warnedInsecure = new Set();
 export function isLoopbackHostname(hostname) {
   return LOOPBACK_HOSTS.has(hostname.endsWith('.') ? hostname.slice(0, -1) : hostname);
 }
-const KNOWN_KEYS = new Set(['port', 'mode', 'secretFiles', 'allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'auditFile', 'upstreams', 'routes']);
+const KNOWN_KEYS = new Set(['port', 'mode', 'secretFiles', 'allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'maxInFlightBytes', 'auditFile', 'upstreams', 'routes']);
 
 // Named upstreams are client-facing: the name becomes /r/<name>/ in the URL, so keep it path-safe and short.
 export const ROUTE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
@@ -89,6 +91,7 @@ export function normalizeConfig(cfg) {
   c.upstreamTimeoutMs ??= 300000;
   c.bodyTimeoutMs ??= 30000;
   c.maxConcurrentRequests ??= 128;
+  c.maxInFlightBytes ??= 256 * 1024 * 1024;
   c.auditFile ??= path.join(projectRoot, 'audit.jsonl');
   if (!Number.isInteger(c.port) || c.port < 0 || c.port > 65535) throw new Error('config: port must be an integer between 0 and 65535');
   if (!['audit', 'mask'].includes(c.mode)) throw new Error('config: mode must be audit or mask');
@@ -97,9 +100,11 @@ export function normalizeConfig(cfg) {
   requirePositiveInt(c.upstreamTimeoutMs, 'upstreamTimeoutMs must be a positive integer');
   requirePositiveInt(c.bodyTimeoutMs, 'bodyTimeoutMs must be a positive integer');
   requirePositiveInt(c.maxConcurrentRequests, 'maxConcurrentRequests must be a positive integer');
+  requirePositiveInt(c.maxInFlightBytes, 'maxInFlightBytes must be a positive integer');
   if (c.maxBodyBytes > MAX_BODY_BYTES) throw new Error('config: maxBodyBytes must be <= ' + MAX_BODY_BYTES);
   if (c.maxResponseBytes > MAX_RESPONSE_BYTES) throw new Error('config: maxResponseBytes must be <= ' + MAX_RESPONSE_BYTES);
   if (c.maxConcurrentRequests > MAX_CONCURRENT_REQUESTS) throw new Error('config: maxConcurrentRequests must be <= ' + MAX_CONCURRENT_REQUESTS);
+  if (c.maxInFlightBytes > MAX_IN_FLIGHT_BYTES) throw new Error('config: maxInFlightBytes must be <= ' + MAX_IN_FLIGHT_BYTES);
   requireBool(c.enableEntropy, 'enableEntropy must be a boolean');
   requireString(c.auditFile, 'auditFile must be a non-empty string');
   if (!Array.isArray(c.allowlist)) throw new Error('config: allowlist must be an array');
