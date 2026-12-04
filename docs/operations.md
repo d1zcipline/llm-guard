@@ -36,6 +36,7 @@ baseURL-override маршрутов провайдеров (Anthropic → `http:
 `pi-extension/` (symlink в `~/.pi/agent/extensions/llm-guard`) стартует guard на `session_start`, если `models.json` указывает хотя бы одного провайдера на `127.0.0.1:<port>/r/`, и останавливает его на `session_shutdown` с `reason=quit`, когда не осталось живых PID-файлов других Pi-процессов.
 - Refcount: `$TMPDIR/llm-guard-pi-<uid>-<port>/<pid>.json`; stale PID-файлы удаляются при следующем start/stop.
 - Ownership: `owner.json` пишется только после успешного старта; остановка проверяет `lsof`/`ps`, поэтому ручной экземпляр и чужой процесс не убиваются.
+- Верификация: порт признаётся своим только после challenge-response proof (свежий nonce → `authProof` = HMAC-SHA256 от `.guard-token`, сравнение `timingSafeEqual`). Чужой процесс, отвечающий `{ok:true,guard:'llm-guard'}` без валидного proof, логируется как `foreign process on :<port>`, показывается ошибкой и не убивается; нет/битый токен-файл → экземпляр неверифицирован (fail-closed), статуса `guard up` нет. После собственного старта proof проверяется до записи `started`; `/guard` показывает `verified=yes/no`. Лог расширения создаётся 0600.
 - `reload`/`new`/`resume`/`fork` не гасят guard: процесс Pi продолжает жить, следующий `session_start` переиспользует его.
 - `SIGKILL` не даёт cleanup: guard останется до следующей Pi-сессии, которая уберёт stale presence и остановит его при выходе.
 - `make pi-off` убирает `/r/` из `models.json`, и расширение перестаёт стартовать guard; `make pi-on` возвращает.

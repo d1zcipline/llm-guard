@@ -32,7 +32,7 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 ```
 make start            # слушает 127.0.0.1:8787 (config.port), foreground; остановить — Ctrl+C
 make health           # проверка (при другом port: make health PORT=8788)
-make test             # все 315 тестов; make quick — быстрая юнит-петля
+make test             # 332 теста ядра + 5 тестов Pi-extension; make quick — быстрая юнит-петля
 ```
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
 
@@ -66,7 +66,7 @@ make test             # все 315 тестов; make quick — быстрая �
 mkdir -p ~/.pi/agent/extensions
 ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/llm-guard
 ```
-Настройки — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`); файл опционален: без него `dir` — родитель realpath symlink'а, `port` — 8788 (шаблон — `config.example.json`). `/guard` в Pi показывает health, число активных сессий и owner; лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log`.
+Настройки — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`); файл опционален: без него `dir` — родитель realpath symlink'а, `port` — 8788 (шаблон — `config.example.json`). Порт расширение использует только после challenge-response proof с `<dir>/.guard-token`: чужой процесс с поддельным health логируется как `foreign process`, показывается ошибкой и не убивается, а `guard up` не пишется. `/guard` в Pi показывает health, верификацию (`verified=yes/no`), число активных сессий и owner; лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log` (0600).
 ## Безопасность — кратко
 - Значения секретов и auth-заголовки НИКОГДА не логируются: audit.jsonl — только типы/счётчики/placeholder-id.
 - Vault в памяти и капнут по размеру; перезапуск теряет карту (рестарт между сессиями рекомендуется). Eviction и trade-off — `docs/security.md`.
@@ -75,4 +75,4 @@ ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/llm-guard
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты; энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-315 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+332 теста ядра (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин) + 5 тестов Pi-extension (challenge-response, скват порта, права лога) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.

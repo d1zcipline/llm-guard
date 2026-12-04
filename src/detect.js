@@ -278,7 +278,10 @@ function rawSpans(detectText, cfg, includePem = true) {
       if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(tok)) continue;
       if (detectText.slice(Math.max(0, start - 40), start).includes('base64,')) continue;
       const hasL = /[a-z]/.test(tok), hasU = /[A-Z]/.test(tok), hasD = /[0-9]/.test(tok), hasB = /[+/=]/.test(tok);
-      const mixed = (hasL && hasU && hasD) || (hasB && hasD && (hasL || hasU) && tok.length >= 32);
+      // A '/'-heavy token is usually a URL or path fragment; a real base64 body also carries a '+' or '='.
+      // Requiring that sigil keeps entropy detection usable (audit G4) without masking documentation links.
+      const pathLike = tok.includes('/') && !/[+=]/.test(tok);
+      const mixed = (hasL && hasU && hasD) || (hasB && hasD && (hasL || hasU) && tok.length >= 32 && !pathLike);
       if (!mixed || shannon(tok) < 3.5) continue;
       detected.push({ start, end: m.indices[0][1], type: 'ENTROPY', priority: 3 });
       if (detected.length > MAX_SPANS) throw new SpanLimitError('entropy');
@@ -454,13 +457,23 @@ export function findSpans(text, vault, cfg) {
   return findSpansChunked(text, vault, cfg);
 }
 
+// A GENERIC_ASSIGN hit on source code (a keyword assigned a call expression or a path) is a false
+// positive: masked inline it costs nothing, but registered globally it rewrites that fragment in
+// every later request (G5).
+const CODE_LIKE_VALUE = /[()[\]{}./\\$`]/;
+export function isCodeLikeAssign(type, value) {
+  return type === 'GENERIC_ASSIGN' && CODE_LIKE_VALUE.test(value);
+}
+
 // A registered value is what restore returns; masking one huge token in bounded pieces keeps the
 // vault and the output proportional to the body even for a 32 MB single-token leaf (R2-CORE-05/06).
 function spanPlaceholders(text, span, vault, detections) {
   let out = '';
   for (let pos = span.start; pos < span.end; pos += MAX_SPAN_CHUNK) {
     const end = Math.min(pos + MAX_SPAN_CHUNK, span.end);
-    const ph = vault.register(text.slice(pos, end), span.type, end - pos < MIN_GLOBAL_SECRET_LEN);
+    const value = text.slice(pos, end);
+    const inline = end - pos < MIN_GLOBAL_SECRET_LEN || isCodeLikeAssign(span.type, value);
+    const ph = vault.register(value, span.type, inline);
     if (!ph) throw new Error('secret placeholder registration failed');
     out += ph;
     detections?.push({ type: span.type, id: ph });
@@ -541,7 +554,8 @@ function maskDenseText(text, vault, cfg, detections) {
     maskGap(start);
     for (let pos = start; pos < s.end; pos += MAX_SPAN_CHUNK) {
       const end = Math.min(pos + MAX_SPAN_CHUNK, s.end);
-      const ph = vault.register(text.slice(pos, end), s.type, false);
+      const value = text.slice(pos, end);
+      const ph = vault.register(value, s.type, isCodeLikeAssign(s.type, value));
       if (!ph) throw new Error('secret placeholder registration failed');
       out += ph;
       sink.push({ type: s.type });

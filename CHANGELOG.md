@@ -3,6 +3,23 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [2.5.0] — 2026-12-04
+Закрытие находок аудита 2026-12-04 (G1–G6). Приёмка — `make test`: **337/337 pass, 0 fail, 0 skip**.
+
+### Security
+- **G1 — `.env`-присваивания**: правило GENERIC_ASSIGN требовало `\b` перед keyword, а `_` — word-char, поэтому `DB_PASSWORD=…`, `MY_API_KEY=…`, `AWS_SECRET_ACCESS_KEY=…` уходили в открытом виде. Ведущая граница заменена на `(?<![A-Za-z0-9])`.
+- **G2 — текстовые вложения**: base64-полезная нагрузка с текстовым MIME (`text/*`, `application/json|xml|yaml|javascript|…`) в `source.data` и в `data:`-URL декодируется, маскируется и кодируется обратно; binary/image и не-UTF-8 payloads остаются непрозрачными.
+- **G3 — верификация инстанса в Pi-extension**: расширение принимало любой процесс, ответивший `{ok:true,guard:'llm-guard'}` на `GET /`, поэтому скват порта перехватывал ключ Pi и промпты. Теперь используется challenge-response (`x-guard-challenge` → HMAC из `.guard-token`, constant-time compare), неверифицированный инстанс не считается рабочим и сопровождается error-notify.
+- **G4 — точность энтропии**: токен с `/` без `+`/`=` считается путевым фрагментом и не маскируется; в локальном конфиге энтропия включена, allowlist отсеивает `sha512-`/`sha256-`/`sha1-`.
+- **G5 — ложные срабатывания на коде**: значения GENERIC_ASSIGN, похожие на код (содержат `( [ { ) ] } . / \ $`), регистрируются inline-only и больше не попадают в глобальный Aho-Corasick (restore сохраняется).
+- **G6 — права лога**: `guard.log` Pi-extension создаётся `0600`.
+
+### Docs
+- `docs/security.md`, `docs/architecture.md`: покрытие текстовых вложений, `.env`-присваиваний, точность `ENTROPY`.
+
+### Changed
+- Версия 2.5.0 (`package.json`, health `version`). `make test` теперь прогоняет и `pi-extension/test/`.
+
 ## [2.4.2] — 2026-12-03
 Закрытие остатков аудита S5/S9/S11. `make test`: **315/315 pass, 0 fail, 0 skip**.
 

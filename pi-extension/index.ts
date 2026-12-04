@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const extensionDir = path.dirname(fileURLToPath(import.meta.url));
@@ -35,21 +36,65 @@ const ownerFile = path.join(runtimeDir, 'owner.json');
 const lockFile = path.join(runtimeDir, 'start.lock');
 const stopLockFile = path.join(runtimeDir, 'stop.lock');
 const logFile = path.join(runtimeDir, 'guard.log');
+// The token file is the only proof of ownership: whoever cannot read it cannot answer a challenge.
+const tokenFile = path.join(guardDir, '.guard-token');
+const GUARD_TOKEN_RE = /^[0-9a-f]{64}$/i;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+let logFileSecured = false;
 function log(message) {
   try {
     fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-    fs.appendFileSync(logFile, new Date().toISOString() + ' [pi ' + process.pid + '] ' + message + '\n');
+    fs.appendFileSync(logFile, new Date().toISOString() + ' [pi ' + process.pid + '] ' + message + '\n', { mode: 0o600 });
+    // An older run created the log world-readable; user-only state must not stay that way.
+    if (!logFileSecured) { fs.chmodSync(logFile, 0o600); logFileSecured = true; }
   } catch { /* logging must never break a session */ }
 }
 
-async function healthy() {
+function notifyUI(ctx, text) {
+  try { if (ctx?.hasUI) ctx.ui.notify(text, 'error'); } catch { /* a UI error must not break a session */ }
+}
+
+function readGuardToken() {
   try {
-    const response = await fetch(base + '/', { signal: AbortSignal.timeout(800) });
+    const token = fs.readFileSync(tokenFile, 'utf8').trim();
+    return GUARD_TOKEN_RE.test(token) ? token : null;
+  } catch { return null; }
+}
+
+function proofMatches(expected, presented) {
+  if (typeof presented !== 'string') return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(presented, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Health marker alone proves nothing: a squatter on the port can copy it and would then receive the Pi key and every
+// prompt. So a fresh nonce is answered only by the process that reads the same .guard-token (A2 challenge-response).
+async function probe() {
+  const challenge = randomBytes(16).toString('hex');
+  const token = readGuardToken();
+  try {
+    const response = await fetch(base + '/', {
+      headers: { 'x-guard-challenge': challenge },
+      signal: AbortSignal.timeout(800),
+    });
     const body = await response.json();
-    return body?.ok === true && body?.guard === 'llm-guard';
-  } catch { return false; }
+    if (body?.ok !== true || body?.guard !== 'llm-guard') return { up: false, verified: false };
+    if (!token) return { up: true, verified: false, reason: 'token' };
+    const expected = createHmac('sha256', token).update(challenge).digest('hex');
+    return { up: true, verified: proofMatches(expected, body.authProof) };
+  } catch { return { up: false, verified: false }; }
+}
+
+function reportUnverified(ctx, state) {
+  if (state.reason === 'token') {
+    log('cannot verify guard on :' + port + ': unreadable or malformed ' + tokenFile);
+    notifyUI(ctx, 'llm-guard на :' + port + ' неверифицирован: нет читаемого ' + tokenFile + '; лог: ' + logFile);
+    return;
+  }
+  log('foreign process on :' + port + ' (health without a valid authProof)');
+  notifyUI(ctx, 'llm-guard на :' + port + ' неверифицирован: порт занят чужим процессом (нет authProof); лог: ' + logFile);
 }
 
 // Disabled proxy (make pi-off) leaves no /r/ baseUrl in models.json: do not start a guard nobody uses.
@@ -104,30 +149,36 @@ function activeSessions() {
   return active;
 }
 
-async function waitHealthy(timeoutMs) {
+async function waitVerified(timeoutMs) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
-    if (await healthy()) return true;
+    if ((await probe()).verified) return true;
     await sleep(150);
   }
   return false;
 }
 
-async function startIfNeeded() {
+async function startIfNeeded(ctx) {
   if (!manage) return;
-  if (await healthy()) return;
+  let state = await probe();
+  if (state.verified) return;
+  // A process that answers the health marker but cannot prove the token is somebody else's: never treat it as ours
+  // and never kill it (ownership stays: only a guard this extension started is stopped).
+  if (state.up) { reportUnverified(ctx, state); return; }
   if (fs.existsSync(lockFile)) {
-    if (await waitHealthy(Math.min(startTimeoutMs, 3000))) return;
+    if (await waitVerified(Math.min(startTimeoutMs, 3000))) return;
     try {
       const stat = fs.statSync(lockFile);
       if (Date.now() - stat.mtimeMs > 15000) fs.rmdirSync(lockFile);
     } catch { /* another starter is working */ }
   }
-  try { fs.mkdirSync(lockFile); } catch { await waitHealthy(startTimeoutMs); return; }
+  try { fs.mkdirSync(lockFile); } catch { await waitVerified(startTimeoutMs); return; }
   try {
-    if (await healthy()) return;
+    state = await probe();
+    if (state.verified) return;
+    if (state.up) { reportUnverified(ctx, state); return; }
     fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-    const fd = fs.openSync(logFile, 'a');
+    const fd = fs.openSync(logFile, 'a', 0o600);
     log('starting ' + guardDir + ' on ' + port);
     // Separate audit file from DSH's guard: two writers and a 10MB rotation race otherwise corrupt the log.
     const auditFile = config.auditFile ? path.resolve(guardDir, config.auditFile) : path.join(guardDir, 'audit-pi-' + port + '.jsonl');
@@ -141,9 +192,9 @@ async function startIfNeeded() {
     fs.closeSync(fd);
     // Provisional ownership: if this Pi process dies mid-start, the last session can still stop the guard it spawned.
     fs.writeFileSync(ownerFile, JSON.stringify({ pid: child.pid, port, startedAt: Date.now() }), { mode: 0o600 });
-    const started = await waitHealthy(startTimeoutMs);
+    const started = await waitVerified(startTimeoutMs);
     if (!started) {
-      log('guard did not become healthy');
+      log('guard did not become verified healthy');
       try { process.kill(child.pid, 'SIGKILL'); } catch { /* already gone */ }
       fs.rmSync(ownerFile, { force: true });
       return;
@@ -156,6 +207,13 @@ async function startIfNeeded() {
       return;
     }
     if (!alive(child.pid)) { log('guard exited during startup'); fs.rmSync(ownerFile, { force: true }); return; }
+    // Our own child must prove it holds the same token file before anything is reported as usable.
+    const proof = await probe();
+    if (!proof.verified) {
+      log('guard on :' + port + ' failed the challenge-response proof');
+      notifyUI(ctx, 'llm-guard на :' + port + ' не прошёл проверку authProof; лог: ' + logFile);
+      return;
+    }
     log('started pid=' + child.pid);
   } finally {
     try { fs.rmdirSync(lockFile); } catch { /* already gone */ }
@@ -226,10 +284,12 @@ export default function (pi) {
       participate();
       // A quitting session may be stopping the shared guard; wait for it, then restart if needed.
       for (let i = 0; i < 30 && fs.existsSync(stopLockFile); i++) await sleep(100);
-      await startIfNeeded();
-      log('session_start: guard ' + (await healthy() ? 'up' : 'down') + ' on :' + port);
-      if (!(await healthy()) && ctx.hasUI) {
-        ctx.ui.notify('llm-guard не запустился; лог: ' + logFile, 'error');
+      await startIfNeeded(ctx);
+      const state = await probe();
+      log('session_start: guard ' + (state.verified ? 'up (verified)' : state.up ? 'unverified (foreign or token missing)' : 'down') + ' on :' + port);
+      if (!state.verified) {
+        if (state.up) reportUnverified(ctx, state);
+        else notifyUI(ctx, 'llm-guard не запустился; лог: ' + logFile);
       }
     } catch (error) {
       log('session_start error: ' + (error?.stack || error));
@@ -237,11 +297,11 @@ export default function (pi) {
   });
 
   // Safety net: session_start may be missed and the guard may die mid-session (config edit, crash, manual kill).
-  subscribe('agent_start', async () => {
+  subscribe('agent_start', async (_event, ctx) => {
     try {
       if (!routingEnabled()) return;
       participate();
-      await startIfNeeded();
+      await startIfNeeded(ctx);
     } catch (error) {
       log('agent_start error: ' + (error?.stack || error));
     }
@@ -261,15 +321,16 @@ export default function (pi) {
 
   try {
     pi.registerCommand('guard', {
-      description: 'llm-guard status: health, active Pi sessions, owner',
+      description: 'llm-guard status: health, verification, active Pi sessions, owner',
       handler: async (_args, ctx) => {
         try {
-          const up = await healthy();
+          const state = await probe();
           const active = activeSessions();
           let owner = 'manual/external';
           try { owner = 'managed pid=' + JSON.parse(fs.readFileSync(ownerFile, 'utf8')).pid; } catch { /* none */ }
-          const text = 'llm-guard :' + port + ' ' + (up ? 'up' : 'down') + '; sessions=' + active.length + '; ' + owner + '; log=' + logFile;
-          ctx.ui.notify(text, up ? 'info' : 'warning');
+          const status = state.verified ? 'up' : state.up ? 'up-unverified' : 'down';
+          const text = 'llm-guard :' + port + ' ' + status + '; verified=' + (state.verified ? 'yes' : 'no') + '; sessions=' + active.length + '; ' + owner + '; log=' + logFile;
+          ctx.ui.notify(text, state.verified ? 'info' : 'warning');
         } catch (error) {
           log('command error: ' + (error?.stack || error));
         }

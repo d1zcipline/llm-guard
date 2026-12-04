@@ -1,4 +1,4 @@
-import { findSpans, maskText, restoreText } from './detect.js';
+import { findSpans, maskText, restoreText, isCodeLikeAssign } from './detect.js';
 import { MIN_GLOBAL_SECRET_LEN } from './vault.js';
 
 // A JSON key is a protocol identifier the provider must echo back (schema property names, tool_use.input
@@ -29,6 +29,50 @@ export function mapLeaves(node, fn, keys = false) {
 const BINARY_SOURCE_TYPES = new Set(['base64', 'image']);
 const BINARY_PART_TYPES = new Set(['input_audio', 'redacted_thinking']);
 const SIGNATURE_BLOCK_TYPES = new Set(['thinking', 'redacted_thinking']);
+// A pasted .env or key file travels as a text attachment; forwarding it verbatim defeated every rule (audit G2).
+const TEXTUAL_MEDIA_RE = /^(?:text\/[^;]*|application\/(?:json|x-ndjson|xml|yaml|x-yaml|javascript|typescript|x-sh|x-python|sql))$/i;
+// 8 MiB of base64 (~6 MiB decoded) is far above a pasted file; bigger payloads stay opaque rather than double memory.
+const MAX_TEXT_ATTACHMENT_B64 = 8 * 1024 * 1024;
+
+// Decode only when the declared type is text and the bytes really are UTF-8: a binary body declared text/plain
+// must keep its bytes instead of being re-encoded. Returns null when the payload cannot be handled safely.
+function decodeTextAttachment(value, mediaType) {
+  if (typeof value !== 'string' || !value || value.length > MAX_TEXT_ATTACHMENT_B64) return null;
+  if (typeof mediaType !== 'string' || !TEXTUAL_MEDIA_RE.test(mediaType)) return null;
+  let buf;
+  try { buf = Buffer.from(value, 'base64'); } catch { return null; }
+  if (!buf.length) return null;
+  const text = buf.toString('utf8');
+  return Buffer.from(text, 'utf8').equals(buf) ? text : null;
+}
+
+function maskTextAttachment(value, mediaType, mask) {
+  const text = decodeTextAttachment(value, mediaType);
+  if (text === null) return value;
+  const masked = mask(text);
+  return masked === text ? value : Buffer.from(masked, 'utf8').toString('base64');
+}
+
+function dataUrlParts(url) {
+  if (typeof url !== 'string' || !url.startsWith('data:')) return null;
+  const comma = url.indexOf(',');
+  if (comma === -1) return null;
+  const meta = url.slice(5, comma).split(';');
+  if (!meta.some(p => p.toLowerCase() === 'base64')) return null;
+  return { mediaType: meta[0] || '', prefix: url.slice(0, comma + 1), payload: url.slice(comma + 1) };
+}
+
+// A "data:text/plain;base64," part is an attachment with a text body, not an image: mask it before the walker
+// treats the data URL as an opaque binary leaf.
+function maskTextualDataUrlPart(part, mask) {
+  if (!part || typeof part !== 'object') return part;
+  const url = part.image_url?.url;
+  const p = dataUrlParts(url);
+  if (!p) return part;
+  const masked = maskTextAttachment(p.payload, p.mediaType, mask);
+  return masked === p.payload ? part : { ...part, image_url: { ...part.image_url, url: p.prefix + masked } };
+}
+
 function opaqueLeaf(path, value, parent) {
   const last = path[path.length - 1];
   const prev = path[path.length - 2];
@@ -105,7 +149,7 @@ function maskKey(key, vault, cfg, det) {
   const spans = findSpans(key, vault, cfg).filter(s => !WEAK_KEY_TYPES.has(s.type));
   let out = '', last = 0;
   for (const s of spans) {
-    const ph = vault.register(s.value, s.type, s.value.length < MIN_GLOBAL_SECRET_LEN);
+    const ph = vault.register(s.value, s.type, s.value.length < MIN_GLOBAL_SECRET_LEN || isCodeLikeAssign(s.type, s.value));
     // fail-closed like applySpans in detect.js: a lost registration must not leak the key (R3-REV-12/INFO-17)
     if (!ph) throw new Error('secret placeholder registration failed');
     out += key.slice(last, s.start) + ph;
@@ -162,8 +206,8 @@ export function maskOpenAIRequest(body, vault, cfg, det) {
     if (!msg || typeof msg !== 'object') continue;
     const c = msg.content;
     if (typeof c === 'string') msg.content = mask(c);
-    else if (Array.isArray(c)) msg.content = c.map(part => mapLeavesGuarded(part, mask, null, [], null, protocolSkip));
-    else if (c && typeof c === 'object') msg.content = mapLeavesGuarded(c, mask, null, [], null, protocolSkip);
+    else if (Array.isArray(c)) msg.content = c.map(part => mapLeavesGuarded(maskTextualDataUrlPart(part, mask), mask, null, [], null, protocolSkip));
+    else if (c && typeof c === 'object') msg.content = mapLeavesGuarded(maskTextualDataUrlPart(c, mask), mask, null, [], null, protocolSkip);
     msg.reasoning_content = maskStr(msg.reasoning_content, vault, cfg, det);
     msg.refusal = maskStr(msg.refusal, vault, cfg, det);
     msg.name = maskStr(msg.name, vault, cfg, det);
@@ -194,6 +238,11 @@ export function maskAnthropicRequest(body, vault, cfg, det) {
   const protocolSkip = protocolValueFn(vault, cfg);
   const maskBlock = block => {
     if (!block || typeof block !== 'object') return block;
+    // document/image blocks carry their body in source.data; a text media type is content, not a binary blob
+    if (block.source && typeof block.source === 'object' && typeof block.source.data === 'string') {
+      const data = maskTextAttachment(block.source.data, block.source.media_type, mask);
+      if (data !== block.source.data) block = { ...block, source: { ...block.source, data } };
+    }
     if (block.type === 'tool_use' && block.input && typeof block.input === 'object') {
       // tool_use.input keys are parameter names echoed in the response, so they get high-confidence key masking too (R2-CORE-09)
       const { input, ...rest } = block;

@@ -8,7 +8,9 @@ export const RULES = [
   { type: 'OPENAI', re: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/gd },
   { type: 'GOOGLE', re: /\bAIza[0-9A-Za-z_-]{35}\b/gd },
   { type: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/gd, gate: 'eyJ' },
-  { type: 'GENERIC_ASSIGN', re: /\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\s*[:=]\s*["']?([^\s"',;]{8,})/gid, group: 1 },
+  // `_` is a word char, so a leading \b skipped .env-style names (DB_PASSWORD=, MY_API_KEY=): the
+  // lookbehind only blocks a keyword preceded by a letter/digit, not by `_` or `-`.
+  { type: 'GENERIC_ASSIGN', re: /(?<![A-Za-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\s*[:=]\s*["']?([^\s"',;]{8,})/gid, group: 1 },
   // Passwords may contain '/' and '@' (percent-encoded too): the greedy class plus the host lookahead
   // masks the whole password instead of leaking the part before the separator (R2-CORE-12).
   { type: 'CONNSTRING', re: /\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https|http):\/\/[^:\s/?#]+:([^\s?#]{1,512})@(?=[A-Za-z0-9])/gid, group: 1, gate: '://' },
