@@ -3,6 +3,24 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версионирование — [SemVer](https://semver.org/lang/ru/).
 Версия видна в health (`GET /` → `version`) и берётся из `package.json`; git-теги `vX.Y.Z`.
 
+## [Unreleased]
+
+### Fixed
+- `make doctor`: локальный маршрут `http://127.0.0.1:<port>/r/<name>` считается guarded на любом порту, а не только на `config.port`. Второй экземпляр для Pi (8788) больше не помечается `direct` и не порождает ложную находку `unprotected`.
+- `test/doctor.test.js`: кейс «конфиг отсутствует» больше не зависит от живого guard на порту по умолчанию (явный свободный `--port`).
+
+### Performance
+- `SseRewriter.feed`: один курсор по буферу вместо пере-слайса на каждую строку — 17.6 → 15.8 мс на 1 MB SSE (−10 %), рост остаётся линейным.
+- `mode: mask` без детекций форвардит исходные байты клиента вместо `JSON.stringify(masked)`: снимается полная сериализация тела (8.5 % стоимости маски на 12 KB, доля растёт с размером тела), байты запроса остаются верными.
+
+### Changed
+- `make test` начинается с `make clean`: suites оставляют per-run конфиги и mock-логи в `test/.tmp` и не убирают их за собой (накопилось 11 931 файл / 47 MB).
+- `src/server.js`: версия читается обычным `../package.json` — обфускация пути через `String.fromCharCode` убрана.
+- `package.json`: `npm test` гоняет те же наборы, что `make test` (`test/` + `pi-extension/test/`).
+- Удалён отработавший `docs/plan-ux.md` (этапы 1–8 закрыты в 2.6.0–2.7.0); `docs/testing.md` дополнен 12 файлами тестов, которых не было в карте.
+
+### Tests
+- 370 (было 368): кросс-портовый guarded-маршрут в `doctor.test.js`, байт-в-байт форвардинг тела без детекций в `integration.test.js`.
 ## [2.7.0] — 2026-12-04
 Pi-extension приведён к документированному контракту расширений Pi (`docs/extensions.md`, `docs/packages.md`). Приёмка — `make test`: **368/368 pass, 0 fail, 0 skip**.
 
@@ -21,7 +39,7 @@ Pi-extension приведён к документированному контр
 - +7 тестов (361 → 368): футер и TAB-дополнение в `extension-auth.test.ts`, `--package`-режим installer'а и предупреждения о двойной установке в `install.test.js`.
 
 ## [2.6.0] — 2026-12-04
-UX установки и настройки в DSH и Pi (этапы 1–7 `docs/plan-ux.md`). Приёмка — `make test`: **361/361 pass, 0 fail, 0 skip**.
+UX установки и настройки в DSH и Pi (этапы 1–7 плана UX). Приёмка — `make test`: **361/361 pass, 0 fail, 0 skip**.
 
 ### Added
 - **`make pi-install` / `make pi-uninstall`** (`scripts/pi-install.mjs`): идемпотентный symlink расширения, проверка `config.json`/`models.json`, генерация `pi-extension/config.json` без зафиксированного порта; отказ от чужой директории и чужого symlink; `--dry-run`.

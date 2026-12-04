@@ -105,7 +105,9 @@ test('health carries the config fingerprint of the running config', async (t) =>
 });
 
 test('doctor exits 1 with the config error when config.json is missing', async () => {
-  const res = await runDoctor(['--config', path.join(tmpDir, `${runId}-absent.json`), '--no-dsh']);
+  // An explicit free port keeps an already-running guard on the default port from turning this into "up verified".
+  const port = await freePort();
+  const res = await runDoctor(['--config', path.join(tmpDir, `${runId}-absent.json`), '--port', String(port), '--no-dsh']);
   assert.equal(res.status, 1);
   assert.match(res.stdout, /\[error\] config:/);
   assert.match(res.stdout, /not running/);
@@ -147,6 +149,22 @@ test('doctor reports config drift after the file is edited while the guard keeps
   const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--no-dsh']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /\[warn\] config-drift/);
+});
+
+test('a Pi route on another guard port still counts as guarded', async (t) => {
+  // The Pi extension normally talks to its own instance (8788) while the DSH bundle listens on config.port:
+  // port-bound matching called that route `direct` and produced a false `unprotected` warning.
+  const port = await freePort();
+  const otherPort = await freePort();
+  const tokenFile = writeToken('other-port-token');
+  const configPath = writeConfig('other-port.json', guardConfig(port, { auditFile: tmpFile('other-port-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const models = modelsFile('other-port-models.json', otherPort);
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--models', models, '--no-dsh']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, new RegExp('route: pi:deepseek guarded http://127.0.0.1:' + otherPort + '/r/deepseek/v1'));
+  assert.doesNotMatch(res.stdout, /unprotected/);
 });
 
 test('a DSH profile pointing at the guard counts as a guarded route', async (t) => {

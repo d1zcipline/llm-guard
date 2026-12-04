@@ -9,7 +9,7 @@ import { SseRewriter } from './sse.js';
 import { Audit } from './audit.js';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-const pkg = JSON.parse(readFileSync(new URL('../' + String.fromCharCode(112,97,99,107,97,103,101) + '.json', import.meta.url), 'utf8'));
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 const HOP = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'accept-encoding', 'expect']);
 // Only credentials the LLM API itself needs may cross the proxy; cookie/referer/origin/x-forwarded-for belong to the caller, not the upstream
@@ -244,8 +244,10 @@ export async function startServer(cfg, opts = {}) {
       safeLog({ dir: 'req', route: protocol, mode: cfg.mode, blocked: true, types: [...new Set(det.map(d => d.type))] });
       return json(res, 400, { error: { message: 'blocked secret type detected' } });
     }
-    // audit mode must not touch the traffic: forward the client bytes instead of a JSON re-serialization
-    const forwardBody = cfg.mode === 'mask' ? JSON.stringify(masked) : bodyBuf;
+    // audit mode must not touch the traffic: forward the client bytes instead of a JSON re-serialization.
+    // Without detections the masked body is deep-equal to the parsed one, so the client bytes are equally faithful
+    // and skip a full re-serialization of a body that can be tens of megabytes.
+    const forwardBody = cfg.mode === 'mask' && det.length ? JSON.stringify(masked) : bodyBuf;
     const reqLog = { dir: 'req', route: protocol, ...upstreamTag, mode: cfg.mode, detections: det.length, types: [...new Set(det.map(d => d.type))] };
     const markers = markerSummaries(det);
     if (markers.length) reqLog.markers = markers;

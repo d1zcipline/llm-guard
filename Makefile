@@ -1,6 +1,10 @@
-.PHONY: test quick start start-port health doctor canary setup audit pi-on pi-off pi-status pi-install pi-uninstall
+.PHONY: test quick clean start start-port health doctor canary setup audit pi-on pi-off pi-status pi-install pi-uninstall
 PORT ?= 8787
-test:
+# Suites keep their per-run configs and mock logs in test/.tmp and do not clean up after themselves,
+# so every run starts from an empty directory instead of accumulating files forever.
+clean:
+	rm -rf test/.tmp
+test: clean
 	node --test test/ pi-extension/test/
 quick:
 	node --test test/detect.test.js test/mask.test.js test/sse.test.js

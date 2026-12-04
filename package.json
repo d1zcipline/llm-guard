@@ -55,6 +55,6 @@
   "scripts": {
     "start": "node src/server.js",
     "pi-routes": "node scripts/pi-routes.mjs",
-    "test": "node --test test/"
+    "test": "node --test test/ pi-extension/test/"
   }
 }

@@ -67,14 +67,18 @@ for (let i = 0; i < args.length; i++) {
 }
 
 // Pi providers carry the route in baseUrl: `http://127.0.0.1:<port>/r/<name>[/v1]`.
-function piRoutes(port) {
-  const root = 'http://127.0.0.1:' + port;
+// A local `/r/<name>` route is a guard route whatever port it names: a second instance on its own port
+// (the Pi-extension default 8788) protects traffic just as well, and matching only config.port called it
+// `direct` and turned a protected setup into a false `unprotected` warning.
+const GUARD_ROUTE_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/r\/[a-z][a-z0-9-]{0,31}(?:\/|$)/;
+
+function piRoutes() {
   let models;
   try { models = JSON.parse(fs.readFileSync(opts.models, 'utf8')); } catch { return []; }
   const routes = [];
   for (const [id, provider] of Object.entries(models.providers ?? {})) {
     const baseURL = provider?.baseUrl ?? provider?.baseURL ?? null;
-    if (baseURL) routes.push({ route: 'pi:' + id, baseURL, guarded: baseURL.startsWith(root + '/r/') });
+    if (baseURL) routes.push({ route: 'pi:' + id, baseURL, guarded: GUARD_ROUTE_RE.test(baseURL) });
   }
   return routes;
 }
@@ -115,7 +119,7 @@ if (!token) {
   } catch { /* nothing answers */ }
 }
 
-const routes = [...piRoutes(port), ...dshRoutes(port)];
+const routes = [...piRoutes(), ...dshRoutes(port)];
 if (unverified) {
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
   findings.push({ severity: 'warn', code: 'unverified', message: 'guard answers but ' + opts.token + ' is not readable, so this check cannot verify it', remedy: 'restart the guard to recreate the token file, or pass --token <file>' });

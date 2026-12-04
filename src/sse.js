@@ -79,32 +79,34 @@ export class SseRewriter {
     if (this.broken || this.done) return [];
     // the server's TextDecoder strips a BOM; direct callers may not, and a leading BOM would become part of the first field name (SSE2-12).
     if (this.lineBuf === '' && chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
-    this.lineBuf += chunk;
+    // One cursor over [pending + chunk] instead of re-slicing lineBuf per line: the old version scanned the
+    // shrunk buffer from 0 for every line and cost 2x on a 190 KB chunk. Only lines are sliced now, and the
+    // unparsed tail is written back once.
+    const buf = this.lineBuf + chunk;
     const out = [];
-    let i = 0;
-    while (i < this.lineBuf.length) {
-      const ch = this.lineBuf[i];
-      if (ch === '\n') {
-        const line = this.lineBuf.slice(0, i);
-        this.lineBuf = this.lineBuf.slice(i + 1);
-        i = 0;
-        this.consumeLine(line, out);
-        // a terminal frame ends the logical response: the rest of this chunk is not relayed (R3-REV-05)
-        if (this.done) { this.lineBuf = ''; return out; }
+    const n = buf.length;
+    let start = 0;
+    let pos = 0;
+    while (pos < n) {
+      const c = buf.charCodeAt(pos);
+      if (c === 10) {
+        this.consumeLine(buf.slice(start, pos), out);
+        pos++;
+        start = pos;
+      } else if (c === 13) {
+        if (pos === n - 1) break; // CRLF may be split across chunks
+        const skip = buf.charCodeAt(pos + 1) === 10 ? 2 : 1;
+        this.consumeLine(buf.slice(start, pos), out);
+        pos += skip;
+        start = pos;
+      } else {
+        pos++;
         continue;
       }
-      if (ch === '\r') {
-        if (i === this.lineBuf.length - 1) break; // CRLF may be split across chunks
-        const skip = this.lineBuf[i + 1] === '\n' ? 2 : 1;
-        const line = this.lineBuf.slice(0, i);
-        this.lineBuf = this.lineBuf.slice(i + skip);
-        i = 0;
-        this.consumeLine(line, out);
-        if (this.done) { this.lineBuf = ''; return out; }
-        continue;
-      }
-      i++;
+      // a terminal frame ends the logical response: the rest of this chunk is not relayed (R3-REV-05)
+      if (this.done) { this.lineBuf = ''; return out; }
     }
+    this.lineBuf = buf.slice(start);
     if (this.lineBuf.length > MAX_EVENT_BYTES) this.limitExceeded();
     return out;
   }

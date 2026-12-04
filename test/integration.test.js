@@ -376,6 +376,19 @@ test('unknown POST /v1/embeddings is rejected with 403 before upstream', async (
   } finally { await stopEnv(env); }
 });
 
+test('mask mode forwards the client bytes when nothing was detected', async () => {
+  const env = await startEnv();
+  try {
+    // Whitespace proves byte fidelity: a JSON re-serialization would collapse it. Nothing to mask, so the
+    // request the client wrote is the request the provider gets.
+    const rawBody = '{ "model":"gpt-canary",   "messages":[{ "role":"user", "content":"plain text" }] }';
+    const res = await post(env.port, '/v1/chat/completions', rawBody);
+    assert.equal(res.status, 200);
+    const sent = env.mock.requests.find(r => r.url === '/v1/chat/completions').body.toString('utf8');
+    assert.equal(sent, rawBody);
+  } finally { await stopEnv(env); }
+});
+
 test('audit mode: canary passes through unmasked, detections logged to audit.jsonl', async () => {
   const env = await startEnv({ mode: 'audit' });
   try {
