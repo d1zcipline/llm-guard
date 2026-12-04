@@ -3,14 +3,16 @@
 Локальный LLM-прокси: маскирует секреты в исходящих запросах к LLM и восстанавливает их в ответах (включая SSE и аргументы tool-call). Это обвязка (harness), а не продукт — подход из курса [Harness_ru](https://github.com/justxor/Harness_ru).
 
 ## Что это за проект
-- Node >= 22, zero-dep ESM. `src/` — прокси (server, mask, sse, detect, rules, vault, audit, config); `test/` — тесты; `docs/` — документация; `commands/` — процедуры с критерием приёмки.
+- Node >= 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`).
+- Карта: `src/` — прокси и общая логика (server, mask, sse, detect, rules, vault, audit, config, overrides, probe, doctor); `index.js`/`client.js`/`locale/`/`cordis.patch.yml` — DSH-бандл; `pi-extension/` — расширение Pi; `scripts/` — CLI (`doctor`, `canary`, `setup`, `pi-routes`, `pi-install`); `test/` — тесты; `docs/` — документация; `commands/` — процедуры с критерием приёмки.
 - Единая точка входа для команд — `Makefile`. Запуск прокси: `make start` вручную (Rex/терминал) или DSH-плагин (`index.js`, бандл через `cordis.patch.yml`); плагин переиспользует уже запущенный экземпляр.
 - Конфиг — `config.json`. Секреты пользователя — `secretFiles` (читает только сам прокси, агент их не читает и не печатает).
 
 ## Как проверить свою работу
 - Быстрая петля: `make quick` — юнит-тесты детекта/mask/sse, < 1 с.
-- Полная проверка: `make test` — все тесты (сейчас 368), включая интеграцию с mock-upstream, regression, Pi-extension и CLI (`doctor`/`canary`/`setup`).
-- Задача сделана, когда `make test` возвращает 0. Живое поведение подтверждается canary-задачей: `commands/canary-run.md`.
+- Полная проверка: `make test` — все тесты (сейчас 370), включая интеграцию с mock-upstream, regression, Pi-extension и CLI (`doctor`/`canary`/`setup`).
+- Локальная проверка поведения: `make doctor` (конфиг, verified health, маршруты DSH/Pi, drift) и `make canary` (маскирование/restore без ключей; mock-upstream). Живой прогон через провайдера — `commands/canary-run.md`.
+- Задача сделана, когда `make test` возвращает 0 и `make doctor` не даёт находок severity=error.
 
 ## Ограничения (проверяемые)
 - Нельзя логировать значения секретов и auth-заголовки: `audit.jsonl` — только типы/счётчики/placeholder-id. `.guard-token` — runtime-credential (64 hex, 0600, в `.gitignore`, не публикуется в npm): не коммитить, не логировать, не печатать, не передавать по сети — аутентификация health только challenge-response (`x-guard-challenge` → `authProof=HMAC(token, nonce)`).
@@ -20,6 +22,7 @@
 - Нельзя эмитить SSE delta после `content_block_stop` / `finish_reason` (порядок протокола).
 - Энтропия по умолчанию выключена (`enableEntropy=false`): не включать без причины — ложные срабатывания на легитимном контенте.
 - Не трогать профиль DSH (`~/.dsh`) без явной просьбы пользователя.
+- `config.json` читается один раз: правка требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Health отдаёт `configHash` — fingerprint нормализованного конфига (не секрет), по нему `make doctor` показывает `config-drift`.
 
 ## Границы задачи
 - Правь только файлы заявленного модуля; нужно вне модуля — остановись и спроси.

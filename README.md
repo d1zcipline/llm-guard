@@ -2,7 +2,7 @@
 
 Reverse-proxy между DSH (или любым OpenAI/Anthropic-клиентом) и провайдером: детектит секреты/PII в исходящих запросах, заменяет их placeholder'ами `[[GUARD_TYPE_8-16hex]]` и восстанавливает реальные значения в ответах, включая SSE-стриминг и аргументы tool-call. Реальные креды не уходят провайдеру; инструменты агента получают реальные значения. Это защита от случайной утечки, не строгая граница от adversarial-агента.
 
-Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh ^0.2.3-alpha.2); `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
+Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`). DSH-бандл: `index.js` + `cordis.patch.yml` (dsh ^0.2.3-alpha.2); `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
 
 ## Документация
 Единый источник правды по каждой теме — профильный док; README только вводит в проект.
@@ -10,12 +10,11 @@ Node ≥ 22, zero-dep ESM. DSH-бандл: `index.js` + `cordis.patch.yml` (dsh 
 - [docs/architecture.md](docs/architecture.md) — поток данных, маршруты и коды ответов, детект, placeholder/vault-механика, SSE, покрытие полей.
 - [docs/operations.md](docs/operations.md) — запуск/остановка, полный справочник config, reuse ручного экземпляра, audit, интеграция DSH, fallback.
 - [docs/security.md](docs/security.md) — модель угроз, границы защиты, vault trade-off, аутентификация reuse, остаточные риски.
-- [docs/testing.md](docs/testing.md) — карта 368 тестов, canary, правило regression.
+- [docs/testing.md](docs/testing.md) — карта 370 тестов, canary, правило regression.
 - [INSTALL.md](INSTALL.md) — короткий путь установки для DSH и Pi.
-- [docs/plan-ux.md](docs/plan-ux.md) — план UX установки/настройки и его статус (этапы 1–7).
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
-- [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/init-config).
+- [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/init-config/apply-overrides/remove-overrides).
 - [CHANGELOG.md](CHANGELOG.md) — история релизов (Keep a Changelog, SemVer).
 
 ## Быстрый старт
@@ -37,7 +36,8 @@ make start            # слушает 127.0.0.1:8787 (config.port), foreground;
 make health           # проверка (при другом port: make health PORT=8788)
 make doctor           # конфиг + health + маршруты DSH/Pi + находки с рецептами
 make canary           # маскирование/restore на обоих протоколах без ключей
-make test             # 368 тестов (ядро + Pi-extension); make quick — быстрая юнит-петля
+make test             # 370 тестов (ядро + Pi-extension); make quick — быстрая юнит-петля
+make clean            # сносит test/.tmp (per-run конфиги и mock-логи прогонов)
 ```
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
 
@@ -77,8 +77,9 @@ make pi-uninstall    # убрать symlink (models.json не трогает —
 - Значения секретов и auth-заголовки НИКОГДА не логируются: audit.jsonl — только типы/счётчики/placeholder-id.
 - Vault в памяти и капнут по размеру; перезапуск теряет карту (рестарт между сессиями рекомендуется). Eviction и trade-off — `docs/security.md`.
 - Reuse ручного экземпляра — только при challenge-response proof от `.guard-token` (HMAC по свежему nonce); токен по сети не передаётся. Механика и принятые остатки — `docs/security.md`.
+- Health — публичный `{ok, guard, version, mode, configHash}`; `configHash` — fingerprint нормализованного конфига, не секрет и не значения `secretFiles`.
 - Модель должна вернуть placeholder дословно; пересказ не восстанавливается.
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты; энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-368 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, installer, doctor/drift, canary, setup-wizard) + живой canary через DSH на обоих протоколах (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+370 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
