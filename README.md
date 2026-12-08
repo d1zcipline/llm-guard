@@ -10,8 +10,9 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 - [docs/architecture.md](docs/architecture.md) — поток данных, маршруты и коды ответов, детект, placeholder/vault-механика, SSE, покрытие полей.
 - [docs/operations.md](docs/operations.md) — запуск/остановка, полный справочник config, reuse ручного экземпляра, audit, интеграция DSH, Orca.
 - [docs/orca-integration.md](docs/orca-integration.md) — Orca: launchd, патч `acp`-профиля, account-маршрут, границы.
+- [docs/orca-ux-plan.md](docs/orca-ux-plan.md) — план UX-интеграции: Orca-плагин, статус-бар, панель, покрытие.
 - [docs/security.md](docs/security.md) — модель угроз, границы защиты, vault trade-off, аутентификация reuse, остаточные риски.
-- [docs/testing.md](docs/testing.md) — карта 387 тестов, canary, правило regression.
+- [docs/testing.md](docs/testing.md) — карта 394 тестов, canary, правило regression.
 - [INSTALL.md](INSTALL.md) — короткий путь установки для DSH и Pi.
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
@@ -34,10 +35,13 @@ Orca запускает DSH с профилем `acp`; `make orca-install` пи�
 ```sh
 make orca-install
 make orca-status     # plist loaded, acp patch guarded, guard verified
+make orca-plugin-check # validate + test Orca-плагина (панель, статус-бар, hook)
 make orca-off
 ```
 Managed-блок также задаёт статический `models` (DeepSeek V4.1 Flash / V4 Pro / V4 Flash): при `baseURL` не на официальном origin DSH отключает официальный model listing, и без списка в пикере Orca остаётся только `deepseek-v4-flash`. После установки откройте новую сессию — открытые сессии патч не перечитывают.
 Покрыт только маршрут **DeepSeek API** (`deepseek-official`): в пикере Orca это модели «DeepSeek API». **DeepSeek Account** (`deepseek-account`) идёт на account-эндпоинты напрямую и не маскируется — для работы с секретами выбирайте API-модель. Фоллбэка нет: если guard не запущен, защищённые запросы падают (fail-closed), а не уходят в обход. Детали — `docs/operations.md` §Orca.
+
+Опциональный UI-слой — `orca-plugin/` (статус-бар, панель покрытия, тумблер и защита Claude/Codex через `agent.launch.before`). Установка: `make orca-plugin-dev` (dev) или `orca plugin install ./orca-plugin`; проверка — `make orca-plugin-check`.
 
 ### Вручную (Rex/любой терминал)
 `cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:
@@ -48,7 +52,8 @@ make health           # проверка (при другом port: make health 
 make doctor           # конфиг + health + маршруты DSH/Pi/Orca + находки с рецептами
 make canary           # маскирование/restore на обоих протоколах без ключей
 make orca-install     # launchd + патч acp-профиля для Orca; orca-status / orca-off
-make test             # 387 тестов (ядро + Pi-extension + Orca); make quick — быстрая юнит-петля
+make test             # 394 теста (ядро + Pi-extension + Orca); make quick — быстрая юнит-петля
+make orca-plugin-check # Orca-плагин: validate + test (нужен orca CLI)
 make clean            # сносит test/.tmp (per-run конфиги и mock-логи прогонов)
 ```
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
@@ -94,4 +99,4 @@ make pi-uninstall    # убрать symlink (models.json не трогает —
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты; энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-387 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, Orca patch/plist/doctor, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+394 теста (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, Orca patch/plist/doctor, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.

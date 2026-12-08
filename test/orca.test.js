@@ -2,13 +2,21 @@
 // calling launchctl.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ORCA_LABEL,
   hasOrcaPatch,
+  healthState,
   launchAgentPlist,
+  launchAgentPort,
+  orcaCoverage,
+  orcaFindings,
   profileBaseURL,
   profileRoute,
+  readAuditTail,
   removeProfilePatch,
   setProfilePatch,
 } from '../src/orca.js';
@@ -93,6 +101,12 @@ test('launchAgentPlist carries the profile port into the job', () => {
   assert.doesNotMatch(launchAgentPlist({ nodePath: '/opt/node', repoRoot: '/repo', logPath: '/tmp/guard.log' }), /--port/);
 });
 
+test('launchAgentPort follows the job when config.port is stale', () => {
+  const plist = launchAgentPlist({ nodePath: '/usr/local/bin/node', repoRoot: '/repo', logPath: '/tmp/g.log', port: 8788 });
+  assert.equal(launchAgentPort(plist), 8788);
+  assert.equal(launchAgentPort('<plist></plist>'), null);
+});
+
 test('launchAgentPlist starts node with the server and survives restarts', () => {
   const plist = launchAgentPlist({ nodePath: '/opt/node', repoRoot: '/repo & more', logPath: '/tmp/guard.log' });
   assert.match(plist, new RegExp('<string>' + ORCA_LABEL + '</string>'));
@@ -102,4 +116,110 @@ test('launchAgentPlist starts node with the server and survives restarts', () =>
   assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
   assert.match(plist, /repo &amp; more/);
   assert.match(plist, /<key>Label<\/key>/);
+});
+
+
+test('healthState distinguishes verified, foreign and down', () => {
+  assert.equal(healthState({ up: true, verified: true, mode: 'mask' }), 'verified');
+  assert.equal(healthState({ up: true, verified: false, foreign: 'marker' }), 'foreign');
+  assert.equal(healthState({ up: false, verified: false }), 'down');
+  assert.equal(healthState(null), 'down');
+});
+
+test('orcaCoverage never claims the account route', () => {
+  assert.deepEqual(orcaCoverage({ guarded: true }), {
+    dshApi: true,
+    dshAccount: false,
+    accountReason: orcaCoverage({}).accountReason,
+  });
+  assert.equal(orcaCoverage(null).dshApi, false);
+});
+
+test('orcaFindings names a down guard behind a guarded route', () => {
+  const findings = orcaFindings({
+    route: { route: 'dsh:acp', guarded: true, baseURL: 'http://127.0.0.1:8787' },
+    plist: { exists: true, loaded: true, stale: false },
+    health: { up: false, verified: false },
+  });
+  const codes = findings.map(finding => finding.code);
+  assert.ok(codes.includes('guard-down'), 'fail-closed route is an error');
+  assert.ok(codes.includes('account-uncovered'), 'account gap stays visible');
+  assert.equal(findings.find(finding => finding.code === 'guard-down').severity, 'error');
+});
+
+test('orcaFindings treats a direct route as a warning, not a verified guard', () => {
+  const findings = orcaFindings({
+    route: { route: 'dsh:acp', guarded: false, baseURL: 'https://api.deepseek.com/anthropic' },
+    plist: { exists: false, loaded: false, stale: false },
+    health: { up: true, verified: true, mode: 'mask' },
+  });
+  const codes = findings.map(finding => finding.code);
+  assert.ok(codes.includes('route-direct'));
+  assert.ok(!codes.includes('guard-down'));
+  assert.ok(!codes.includes('account-uncovered'), 'nothing is guarded, so do not imply partial coverage');
+});
+
+test('readAuditTail returns request metadata only, newest first', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-guard-audit-'));
+  const file = path.join(dir, 'audit.jsonl');
+  const lines = [
+    { ts: '2026-12-08T12:00:00.000Z', dir: 'req', route: 'openai', detections: 0, types: [] },
+    { ts: '2026-12-08T12:01:00.000Z', dir: 'req', route: 'anthropic', detections: 2, types: ['API_KEY', 'AWS_KEY'], mode: 'mask' },
+    { ts: '2026-12-08T12:02:00.000Z', dir: 'egress', route: 'anthropic', upstreamStatus: 200 },
+    { ts: '2026-12-08T12:03:00.000Z', dir: 'req', route: 'openai', rejected: 400 },
+  ];
+  fs.writeFileSync(file, lines.map(line => JSON.stringify(line)).join('\n') + '\n');
+  try {
+    const recent = readAuditTail(file);
+    assert.equal(recent.length, 2);
+    assert.equal(recent[0].route, 'anthropic');
+    assert.deepEqual(recent[0].types, ['API_KEY', 'AWS_KEY']);
+    assert.equal(recent[0].detections, 2);
+    assert.equal(recent[0].at, '2026-12-08T12:01:00.000Z');
+    assert.equal('value' in recent[0], false, 'no audit fields leak through');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('orca-install status --json reports route, coverage, audit and findings', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-guard-orca-status-'));
+  const profile = path.join(dir, 'profiles', 'acp');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), '# test\n[]\n');
+  const config = path.join(dir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    port: 8799,
+    mode: 'mask',
+    auditFile: path.join(dir, 'audit.jsonl'),
+    upstreams: {
+      anthropic: { baseURL: 'https://api.anthropic.com' },
+      openai: { baseURL: 'https://api.openai.com/v1' },
+    },
+  }));
+  fs.writeFileSync(path.join(dir, 'audit.jsonl'), JSON.stringify({
+    ts: '2026-12-08T12:01:00.000Z', dir: 'req', route: 'anthropic', detections: 1, types: ['API_KEY'], mode: 'mask',
+  }) + '\n');
+  try {
+    const result = spawnSync(process.execPath, [
+      path.resolve('scripts/orca-install.mjs'),
+      'status', '--json',
+      '--config', config,
+      '--dsh-home', dir,
+      '--plist', path.join(dir, 'missing.plist'),
+    ], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.state, 'down');
+    assert.equal(out.profile.exists, true);
+    assert.equal(out.profile.managed, false);
+    assert.equal(out.coverage.dshApi, false);
+    assert.equal(out.audit.recent.length, 1);
+    assert.equal(out.audit.recent[0].detections, 1);
+    assert.ok(out.findings.some(finding => finding.code === 'route-unmanaged'));
+    assert.equal(JSON.stringify(out).includes('AKIA'), false, 'no secret values in status');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

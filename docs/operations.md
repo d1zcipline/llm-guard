@@ -53,14 +53,17 @@ Orca — лаунчер агентов: DSH-чат он запускает с `D
 - Orca привязывает варианты effort к модели из своего live-каталога: после установки откройте нужную модель один раз (или сделайте её дефолтной в `acp`-патче), тогда в пикере появятся Off/Low/High/Max. Статический `models` effort-метаданных не содержит, поэтому у ещё не открывавшейся модели выбор effort может отсутствовать;
 - новый маршрут применяется к следующему старту DSH-сессии; открытые сессии не меняются. После `make orca-install` откройте новую сессию, чтобы пикер перечитал каталог.
 
-Проверка: `make orca-status` — plist present/loaded, `acp`-патч guarded/direct, health verified. `make doctor` показывает `route: dsh:acp guarded` и `warn orca-autostart-missing`, если plist отсутствует или не загружен (`--no-dsh` отключает скан).
+Проверка: `make orca-status` — plist present/loaded, `acp`-патч guarded/direct, health verified, находки и хвост audit. `status --json` отдаёт `state`, `coverage`, `autostart`, `audit.recent` (только типы/счётчики) и машинные `findings` (`guard-down`, `route-direct`, `guard-foreign`, `account-uncovered`); `repair` — идемпотентный `install`. `make doctor` показывает `route: dsh:acp guarded` и `warn orca-autostart-missing`, если plist отсутствует или не загружен (`--no-dsh` отключает скан).
+
+UI-слой: `orca-plugin/` — `trusted-worker` (Settings → Plugins → llm-guard). Плагин не дублирует установщик: тумблер вызывает `scripts/orca-install.mjs install|uninstall`, панель читает `status --json`, статус-бар проверяет health через challenge-response. Хук `agent.launch.before` подставляет `ANTHROPIC_BASE_URL` (Claude Code) и `OPENAI_BASE_URL` (Codex) только для локальных workspace; при неподтверждённом guard запуск отклоняется (`onError: "deny"`). WSL/SSH/VM и `deepseek-account` не покрыты. Установка: `make orca-plugin-dev` или `orca plugin install ./orca-plugin`; проверка: `make orca-plugin-check`.
 
 Откат: `make orca-off` — `bootout`, удаление plist, удаление managed-блока; если в патче не осталось строк, возвращается `[]`. Вручную запущенный `make start` не затрагивается. Чужую строку `llm-deepseek` uninstall не трогает.
 
 Границы:
 - Покрыт только `deepseek-official` (в Orca — «DeepSeek API»). `deepseek-account` («DeepSeek Account») использует account-эндпоинты/токен, трафик идёт напрямую и не маскируется. Выбранную в Orca модель из профиля/launchd не определить — это ответственность пользователя.
 - Фоллбэка нет: если guard не запущен, запросы DeepSeek API падают. `KeepAlive` поднимает процесс, но in-flight запрос не переигрывается.
-- macOS-only (launchd). На Linux/Windows — `make start`/systemd вручную.
+- macOS-only (launchd). На Linux/Windows — `make start`/systemd вручную; плагин в v1 тоже опирается на launchd.
+- Orca-плагин получает доступ пользователя (запуск guard, чтение `.guard-token` для proof, правка `acp`-патча). Он не логирует токен и не показывает значения секретов; панель — только типы/счётчики audit.
 - Пока launchd-джоба жива, `make start` даст EADDRINUSE: сначала `make orca-off` (снимет и маршрут) или `launchctl bootout gui/$UID/dev.llm-guard.proxy` (только процесс, патч останется).
 - Переезд каталога пакета или смена node ломают plist: повторите `make orca-install`; `make orca-status` покажет missing/not loaded.
 - Installer пишет только managed-блок и не читает остальной патч как секрет; значения `config.json`/токена не печатаются.

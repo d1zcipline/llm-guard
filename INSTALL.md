@@ -18,6 +18,7 @@ Node ≥ 22, из каталога пакета. Полный справочни
 2. `make orca-install` — launchd-джоба `dev.llm-guard.proxy` (guard поднимается при логине, `KeepAlive` после падения) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, который меняет `baseURL` только строки `llm-deepseek` (DeepSeek API). `DEEPSEEK_BASE_URL` намеренно не используется: он двигает и account-маршрут, ломая DeepSeek Account.
 3. Открыть **новую** сессию (открытые патч не перечитывают) и выбрать модель **DeepSeek API** (`deepseek-official`). Managed-блок задаёт статический каталог V4.1 Flash / V4 Pro / V4 Flash: при локальном `baseURL` DSH не запрашивает официальный listing, поэтому без списка в пикере остаётся только `deepseek-v4-flash`. Модели **DeepSeek Account** идут напрямую и не маскируются.
 4. `make orca-status` — plist загружен, `acp`-патч указывает на guard, health verified; `make doctor` покажет `dsh:acp guarded`.
+5. Опционально: `make orca-plugin-dev` — Orca-плагин со статус-баром и панелью покрытия; тумблер в Settings → Plugins → llm-guard делает шаги 2–3 без терминала. Плагин защищает и запуск Claude/Codex (`agent.launch.before`), но не трогает WSL/SSH и не покрывает DeepSeek Account.
 
 Откат: `make orca-off` — выгружает launchd-джобу и удаляет managed-блок из `cordis.patch.yml` (пустой профиль снова получает `[]`). Вручную запущенный guard не убивается. Фоллбэка нет: если guard не поднялся, запросы DeepSeek API падают (fail-closed).
 

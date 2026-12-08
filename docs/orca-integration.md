@@ -1,6 +1,9 @@
 # План: Orca как поддерживаемое приложение
 
 Статус: Фазы 0–4 реализованы (2026-12-08), Фаза 5 — опционально. Владелец: llm-guard.
+UX-план следующего шага (Orca-плагин, статус-бар, панель, покрытие) — [orca-ux-plan.md](orca-ux-plan.md).
+
+2026-12-08: в ветке `feat/orca-ux-plugin` добавлен `orca-plugin/` — статус-бар, панель покрытия, тумблер и хук `agent.launch.before` для Claude/Codex; `orca-install status --json` расширен (`state`/`coverage`/`audit`/`findings`). Плагин установлен в Orca (`local.llm-guard`) и проверен: статус-бар verified, панель, audit, env хука. DeepSeek Account по решению пользователя не покрывается и в панели не показывается; self-healing ещё нет.
 
 ## Цель
 
@@ -101,7 +104,7 @@ launchd (KeepAlive) ── держит llm-guard запущенным
 - [x] Тест: `doctor` видит `dsh:acp guarded`; прямой baseURL — `direct` + `unprotected` — `test/doctor.test.js`.
 - [x] `launchctl` в тестах не вызывается.
 - [ ] Автотеста на install/uninstall нет: откат проверен вручную (`install` → `uninstall` → `install`); чистые `setProfilePatch`/`removeProfilePatch` покрыты.
-- [x] `make test` — 387/387 pass.
+- [x] `make test` — 394/394 pass (2026-12-08, после UX-ветки).
 
 ## Изменяемые файлы
 
@@ -155,6 +158,6 @@ make canary          # без ключей, оба протокола
 - WSL/SSH/paired Orca.
 - Маскирование `/v1/tools/*` (passthrough).
 
-## Фаза 5 (опционально, позже)
+## Фаза 5 (частично реализована в `feat/orca-ux-plugin`)
 
 Orca-плагин `llm-guard-orca`: `trusted-worker`, hook `agent.launch.before`, статическая инъекция `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` для локальных терминальных агентов. Без fallback: env подставляется всегда; если guard недоступен, запрос падает (fail-closed), а status bar плагина показывает `llm-guard: down`. Перед началом фазы согласовать список агентов и их env-переменные.

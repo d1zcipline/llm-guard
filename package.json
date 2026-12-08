@@ -21,6 +21,7 @@
     "config.example.json",
     "scripts",
     "pi-extension",
+    "orca-plugin",
     "Makefile",
     "AGENTS.md",
     "README.md",

@@ -1,0 +1,81 @@
+{
+  "manifestVersion": 2,
+  "id": "llm-guard",
+  "name": "llm-guard",
+  "version": "0.1.0",
+  "description": "Маскирует секреты в запросах Orca к моделям, восстанавливает их в ответах и показывает честный статус защиты.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" },
+    { "kind": "workspace:read" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "status",
+        "title": "llm-guard",
+        "icon": "check",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "check", "title": "llm-guard: Проверить защиту" },
+      { "id": "enable", "title": "llm-guard: Включить защиту" },
+      { "id": "disable", "title": "llm-guard: Выключить защиту" },
+      { "id": "repair", "title": "llm-guard: Починить маршрут" }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Защищать Orca",
+        "description": "Переводит модель DeepSeek API на локальный прокси и держит guard запущенным. Открытые чаты не меняются: нужен новый чат.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "guardDir",
+        "title": "Каталог llm-guard",
+        "description": "Папка пакета llm-guard с config.json. Пусто — найти автоматически по расположению плагина.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "coverAgents",
+        "title": "Защищать терминальных агентов",
+        "description": "Подставляет base URL guard в запуск Claude Code и Codex. Не действует на WSL, SSH и удалённые хосты.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "strictAgentLaunch",
+        "title": "Не запускать агентов без guard",
+        "description": "Если guard недоступен, запуск Claude/Codex отклоняется вместо тихого прямого запроса. Отключение разрешает незащищённый запуск.",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "guard",
+        "icon": "check",
+        "tone": "neutral",
+        "tooltip": "llm-guard",
+        "command": "check"
+      }
+    ],
+    "hooks": [
+      { "event": "agent.launch.before", "onError": "deny" }
+    ],
+    "events": [
+      { "on": "workspace.changed" }
+    ]
+  }
+}

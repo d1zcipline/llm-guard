@@ -1,6 +1,7 @@
 // Orca integration: Orca runs DSH on the shared harness home, so the DeepSeek API route is redirected by the `acp`
 // profile patch, not by DEEPSEEK_BASE_URL. The env var also moves the account route and breaks it; the profile row
 // `llm-deepseek` is API-only. The proxy itself is kept alive by launchd, never spawned by Orca.
+import fs from 'node:fs';
 import path from 'node:path';
 
 export const ORCA_PROFILE = 'acp';
@@ -138,6 +139,93 @@ export function profileRoute(text, port = 8787) {
   return { route: 'dsh:' + ORCA_PROFILE, baseURL, guarded: root.test(baseURL.replace(/\/+$/, '')) };
 }
 
+export const ORCA_ACCOUNT_REASON = 'DeepSeek Account uses its own account endpoint; the llm-deepseek row does not move it';
+
+// `route` is the `profileRoute` result (or null). Account coverage is not configurable through this profile.
+export function orcaCoverage(route) {
+  return { dshApi: Boolean(route?.guarded), dshAccount: false, accountReason: ORCA_ACCOUNT_REASON };
+}
+
+// The status bar must not guess: each finding names the one thing a person can act on. `enabled` is the plugin's
+// wish; the CLI only reports what is true right now, so it stays useful when the plugin is not installed.
+export function orcaFindings({ route, profileExists = true, plist = null, health = null } = {}) {
+  const findings = [];
+  const state = healthState(health);
+  if (!profileExists) {
+    findings.push({ code: 'profile-missing', severity: 'error', message: 'DSH profile acp was not found; run Orca once first' });
+    return findings;
+  }
+  if (!route) {
+    findings.push({ code: 'route-unmanaged', severity: 'warn', message: 'the acp profile has no llm-guard managed block', remedy: 'make orca-install' });
+  } else if (!route.guarded) {
+    findings.push({ code: 'route-direct', severity: 'warn', message: 'the llm-deepseek row does not point at the guard: ' + route.baseURL, remedy: 'make orca-install' });
+  }
+  if (state === 'foreign') {
+    findings.push({ code: 'guard-foreign', severity: 'error', message: 'the guard port answers but cannot prove it owns .guard-token', remedy: 'stop the process on the port, or change config.port' });
+  } else if (state === 'down' && route?.guarded) {
+    findings.push({ code: 'guard-down', severity: 'error', message: 'the route points at the guard, but it is not running; requests will fail closed', remedy: 'make start (or make orca-install)' });
+  }
+  if (route?.guarded && plist) {
+    if (!plist.exists || !plist.loaded) {
+      findings.push({ code: 'autostart-missing', severity: 'warn', message: 'no loaded launchd job keeps the guard alive; it may be down at the next login', remedy: 'make orca-install' });
+    } else if (plist.stale) {
+      findings.push({ code: 'autostart-stale', severity: 'warn', message: 'the launchd job points at a different src/server.js', remedy: 'make orca-install' });
+    }
+  }
+  if (route?.guarded) findings.push({ code: 'account-uncovered', severity: 'info', message: ORCA_ACCOUNT_REASON });
+  return findings;
+}
+
+export function healthState(health) {
+  if (!health || health.up !== true) return 'down';
+  if (health.verified === true) return 'verified';
+  if (health.foreign) return 'foreign';
+  return 'unverified';
+}
+
+// Audit lines are metadata only (types/counters/placeholders), so the panel can show them without touching secrets.
+// A tail read keeps a long audit.jsonl out of memory; a partial first line is dropped.
+export function readAuditTail(file, { maxBytes = 64 * 1024, limit = 20 } = {}) {
+  if (typeof file !== 'string' || !file) return [];
+  let fd = null;
+  try {
+    const stat = fs.statSync(file);
+    const start = Math.max(0, stat.size - maxBytes);
+    const size = stat.size - start;
+    if (size <= 0) return [];
+    const buf = Buffer.alloc(size);
+    fd = fs.openSync(file, 'r');
+    fs.readSync(fd, buf, 0, size, start);
+    let text = buf.toString('utf8');
+    if (start > 0) {
+      const newline = text.indexOf('\n');
+      if (newline === -1) return [];
+      text = text.slice(newline + 1);
+    }
+    const recent = [];
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (!entry || entry.dir !== 'req' || entry.rejected) continue;
+      recent.push({
+        at: typeof entry.ts === 'string' ? entry.ts : null,
+        route: typeof entry.route === 'string' ? entry.route : null,
+        upstream: typeof entry.upstream === 'string' ? entry.upstream : null,
+        mode: typeof entry.mode === 'string' ? entry.mode : null,
+        detections: Number.isInteger(entry.detections) ? entry.detections : 0,
+        types: Array.isArray(entry.types) ? entry.types.filter(t => typeof t === 'string').slice(0, 12) : [],
+        blocked: entry.blocked === true,
+      });
+    }
+    return recent.slice(-limit).reverse();
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) try { fs.closeSync(fd); } catch { /* best effort */ }
+  }
+}
+
 function xml(value) {
   return String(value)
     .replaceAll('&', '&amp;')
@@ -145,6 +233,15 @@ function xml(value) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&apos;');
+}
+
+// Status must follow the port the job actually runs on: an install with `--port` writes it into the job, while
+// config.port may still be the old value. A missing/zero value falls back to config.port.
+export function launchAgentPort(text) {
+  const match = /<string>--port<\/string>\s*<string>(\d+)<\/string>/.exec(String(text ?? ''));
+  if (!match) return null;
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
 }
 
 export function launchAgentPlist({ label = ORCA_LABEL, nodePath, repoRoot, logPath, port }) {

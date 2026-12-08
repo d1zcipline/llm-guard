@@ -1,4 +1,4 @@
-.PHONY: test quick clean start start-port health doctor canary setup audit pi-on pi-off pi-status pi-install pi-uninstall orca-install orca-on orca-off orca-status
+.PHONY: test quick clean start start-port health doctor canary setup audit pi-on pi-off pi-status pi-install pi-uninstall orca-install orca-on orca-off orca-status orca-plugin-check orca-plugin-dev
 PORT ?= 8787
 # Suites keep their per-run configs and mock logs in test/.tmp and do not clean up after themselves,
 # so every run starts from an empty directory instead of accumulating files forever.
@@ -40,3 +40,10 @@ orca-off:
 	node scripts/orca-install.mjs uninstall
 orca-status:
 	node scripts/orca-install.mjs status
+orca-plugin-check:
+	orca plugin validate orca-plugin
+	orca plugin test orca-plugin
+	orca plugin check orca-plugin
+
+orca-plugin-dev:
+	orca plugin dev load ./orca-plugin

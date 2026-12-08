@@ -13,9 +13,15 @@ import { probeGuard, probeGuardWithRetry } from '../src/probe.js';
 import {
   ORCA_LABEL,
   ORCA_PROFILE,
+  hasOrcaPatch,
+  healthState,
   launchAgentPlist,
+  launchAgentPort,
+  orcaCoverage,
+  orcaFindings,
   profileBaseURL,
   profileRoute,
+  readAuditTail,
   removeProfilePatch,
   setProfilePatch,
 } from '../src/orca.js';
@@ -42,7 +48,8 @@ function usage() {
     '',
     'install    write the launchd job and point the acp profile at the guard (default)',
     'uninstall  unload the launchd job and remove the managed profile patch',
-    'status     show launchd, acp profile patch and guard health',
+    'status     show launchd, acp profile patch, guard health, coverage and audit tail',
+    'repair     same as install: re-apply the managed block and the launchd job',
     '',
     'Options:',
     '  --config <file>    guard config.json (default: <repo>/config.json)',
@@ -86,7 +93,7 @@ for (let i = 2; i < process.argv.length; i++) {
   opts.command = arg;
 }
 if (!opts.command) opts.command = 'install';
-if (!['install', 'uninstall', 'status'].includes(opts.command)) {
+if (!['install', 'uninstall', 'status', 'repair'].includes(opts.command)) {
   usage();
   process.exit(1);
 }
@@ -122,9 +129,11 @@ function requireDarwin() {
   if (process.platform !== 'darwin') fail('launchd autostart is macOS-only; run `make start` (or a systemd unit) on this OS');
 }
 
-function readPort() {
-  let cfg;
-  try { cfg = loadConfig(opts.config); } catch (error) { fail('cannot load ' + opts.config + ': ' + (error?.message ?? error)); }
+function readConfig() {
+  try { return loadConfig(opts.config); } catch (error) { fail('cannot load ' + opts.config + ': ' + (error?.message ?? error)); }
+}
+
+function readPort(cfg = readConfig()) {
   if (opts.port) return opts.port;
   if (cfg.port === 0) fail('config.json port 0 is not supported by orca-install; set a fixed port');
   if (cfg.port) return cfg.port;
@@ -179,22 +188,44 @@ async function waitForHealth(port, attempts = 20) {
   return null;
 }
 
-async function status(port) {
+async function status(cfg) {
   const text = readText(patchFile);
-  const route = text === null ? null : profileRoute(text, port);
-  const loaded = process.platform === 'darwin' ? isLoaded() : false;
   const plistExists = fs.existsSync(opts.plist);
   const plistText = readText(opts.plist);
+  // A loaded label under another path is not this plist: status must not report "missing, loaded".
+  const loaded = plistExists && process.platform === 'darwin' ? isLoaded() : false;
+  const port = opts.port ?? launchAgentPort(plistText) ?? readPort(cfg);
+  const route = text === null ? null : profileRoute(text, port);
   const program = plistText ? (/<string>([^<]*src\/server\.js)<\/string>/.exec(plistText)?.[1] ?? null) : null;
   const expectedProgram = path.join(repoRoot, 'src', 'server.js');
   const stale = plistExists && program !== expectedProgram;
   const token = readGuardToken(process.env.LLM_GUARD_TOKEN_FILE || guardTokenPath);
   const health = await probeGuardWithRetry(port, token);
+  const healthBody = health?.guard
+    ? { up: true, verified: true, mode: health.mode, version: health.version, configHash: health.configHash }
+    : health?.foreign
+      ? { up: true, verified: false, foreign: health.foreign }
+      : { up: false, verified: false };
+  const state = healthState(healthBody);
+  const plistState = { path: opts.plist, exists: plistExists, loaded, program, stale };
+  const findings = orcaFindings({ route, profileExists: text !== null, plist: plistState, health: healthBody });
   const result = {
     port,
-    plist: { path: opts.plist, exists: plistExists, loaded, program, stale },
-    profile: { name: opts.profile, path: patchFile, exists: text !== null, route },
-    health: health?.guard ? { up: true, verified: true, mode: health.mode } : health?.foreign ? { up: true, verified: false, foreign: health.foreign } : { up: false, verified: false },
+    state,
+    plist: plistState,
+    profile: {
+      name: opts.profile,
+      path: patchFile,
+      exists: text !== null,
+      managed: text !== null && hasOrcaPatch(text),
+      route,
+    },
+    health: healthBody,
+    coverage: orcaCoverage(route),
+    autostart: { path: opts.plist, exists: plistExists, loaded, stale },
+    audit: { path: cfg.auditFile, recent: readAuditTail(cfg.auditFile) },
+    findings,
+    checkedAt: new Date().toISOString(),
   };
   if (opts.json) {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
@@ -205,6 +236,10 @@ async function status(port) {
   lines.push('  plist:   ' + opts.plist + ' (' + (plistExists ? 'present' : 'missing') + ', ' + (loaded ? 'loaded' : 'not loaded') + (stale ? ', STALE: ' + program : '') + ')');
   lines.push('  profile: ' + patchFile + ' ' + (route ? 'guarded' + (route.guarded ? '' : ' (direct)') + ' ' + route.baseURL : 'no managed patch'));
   lines.push('  guard:   ' + (health?.guard ? 'up verified mode=' + health.mode : health?.foreign ? 'up foreign (' + health.foreign + ')' : 'not running'));
+  const masked = result.audit.recent.reduce((sum, entry) => sum + entry.detections, 0);
+  lines.push('  audit:   ' + result.audit.recent.length + ' recent request(s), ' + masked + ' masked');
+  lines.push('  findings:' + (findings.length ? '' : ' none'));
+  for (const finding of findings) lines.push('    ' + finding.severity + ' ' + finding.code + ': ' + finding.message + (finding.remedy ? ' — ' + finding.remedy : ''));
   process.stdout.write(lines.join('\n') + '\n');
 }
 
@@ -319,8 +354,10 @@ async function uninstall() {
 }
 
 try {
-  if (opts.command === 'status') await status(readPort());
-  else if (opts.command === 'install') await install(readPort());
+  if (opts.command === 'status') {
+    const cfg = readConfig();
+    await status(cfg);
+  } else if (opts.command === 'install' || opts.command === 'repair') await install(readPort());
   else await uninstall();
 } catch (error) {
   fail(error?.message ?? String(error));
