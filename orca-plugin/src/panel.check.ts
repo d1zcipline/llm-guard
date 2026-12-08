@@ -26,6 +26,16 @@ export default defineCheck({
       }),
     },
   },
+  audit: {
+    requests: {
+      'status.get': () => ({
+        status: guardStatus({
+          health: { state: 'verified', mode: 'audit', version: '2.7.0', configHash: 'x' },
+          coverage: { dshApi: false, dshAccount: false, accountReason: '', agents: ['claude'], agentsEnabled: true, pi: null },
+        }),
+      }),
+    },
+  },
   disabled: {
     requests: {
       'status.get': () => ({

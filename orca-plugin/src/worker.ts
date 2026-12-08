@@ -36,6 +36,9 @@ type WorkspaceRow = {
   hostId: string | null
 }
 
+type WorkspaceList = { rows: WorkspaceRow[]; truncated: boolean }
+type LocalVerdict = 'local' | 'remote' | 'unknown'
+
 type PluginSettings = {
   enabled: boolean
   guardDir: string
@@ -53,15 +56,17 @@ type Runtime = {
   strict: boolean
   health: Health
   healthAt: number
+  healthKey: string | null
   healthPromise: Promise<Health> | null
   lastBar: string
   lastHealth: GuardState | null
+  lastMode: Health['mode']
   downNotified: boolean
   timer: ReturnType<typeof setInterval> | null
   applying: boolean
-  workspaces: WorkspaceRow[] | null
+  workspaces: WorkspaceList | null
   workspacesAt: number
-  workspacesPromise: Promise<WorkspaceRow[] | null> | null
+  workspacesPromise: Promise<WorkspaceList | null> | null
 }
 
 const DEFAULTS: PluginSettings = {
@@ -198,17 +203,44 @@ function nodeBinary(): string {
   return 'node'
 }
 
+// Do not hand provider keys and other Orca secrets to an external guard checkout: the installer
+// only needs the standard process context plus the DSH/token overrides.
+function childEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {}
+  for (const key of [
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'SHELL',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'LANG',
+    'LC_ALL',
+    'DSH_HOME',
+    'LLM_GUARD_TOKEN_FILE',
+    'SystemRoot',
+    'ComSpec',
+    'PATHEXT',
+    'WINDIR',
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key]
+  }
+  return env
+}
+
 async function runCli(dir: string | null, command: string, timeout = 15000): Promise<Record<string, unknown>> {
   if (!dir) throw codeError('guard-dir-missing', 'Каталог llm-guard не найден. Укажите его в Settings → Plugins → llm-guard.')
-  const script = join(dir, 'scripts', 'orca-install.mjs')
-  if (!existsSync(script)) {
-    throw codeError('guard-dir-invalid', 'В каталоге нет scripts/orca-install.mjs: ' + dir)
+  if (!isGuardRoot(dir)) {
+    throw codeError('guard-dir-invalid', 'Каталог не похож на llm-guard (нужны package.json name=llm-guard и scripts/orca-install.mjs): ' + dir)
   }
+  const script = join(dir, 'scripts', 'orca-install.mjs')
   const result = spawnSync(nodeBinary(), [script, command, '--json'], {
     cwd: dir,
     encoding: 'utf8',
     timeout,
-    env: process.env,
+    env: childEnv(),
   })
   if (result.error) {
     throw codeError('cli-spawn', 'Не удалось запустить orca-install: ' + (result.error.message ?? 'unknown error'))
@@ -229,9 +261,14 @@ async function runCli(dir: string | null, command: string, timeout = 15000): Pro
 }
 
 function readToken(dir: string | null): string | null {
-  if (!dir) return null
+  const file = process.env.LLM_GUARD_TOKEN_FILE
+    ? resolve(process.env.LLM_GUARD_TOKEN_FILE)
+    : dir
+      ? join(dir, '.guard-token')
+      : null
+  if (!file) return null
   try {
-    const token = readFileSync(join(dir, '.guard-token'), 'utf8').trim()
+    const token = readFileSync(file, 'utf8').trim()
     return /^[0-9a-f]{64}$/.test(token) ? token : null
   } catch {
     return null
@@ -289,11 +326,11 @@ function healthLabel(health: Health): string {
   return stateLabel(health.state) + (health.mode ? ' · ' + health.mode : '')
 }
 
-function coverageOf(raw: Record<string, unknown>, coverAgents: boolean, enabled: boolean) {
+function coverageOf(raw: Record<string, unknown>, coverAgents: boolean, enabled: boolean, mode: Health['mode']) {
   const route = (raw.profile as { route?: { guarded?: unknown } } | undefined)?.route
   const rawCoverage = raw.coverage as { accountReason?: unknown } | undefined
   return {
-    dshApi: route?.guarded === true,
+    dshApi: route?.guarded === true && mode === 'mask',
     dshAccount: false,
     accountReason:
       typeof rawCoverage?.accountReason === 'string'
@@ -343,6 +380,21 @@ function pluginFindings(status: {
       severity: 'error',
       message: 'Порт guard занят процессом, который не может подтвердить владение .guard-token.',
       remedy: 'Остановите чужой процесс или измените config.port.',
+    })
+  }
+  if (status.profile.guarded && status.health.state === 'verified' && status.health.mode === 'audit') {
+    findings.push({
+      code: 'audit-mode',
+      severity: 'error',
+      message: 'Guard в audit-режиме: трафик логируется, но НЕ маскируется.',
+      remedy: 'Смените mode на mask в config.json и перезапустите guard.',
+    })
+  } else if (status.profile.guarded && status.health.state === 'verified' && status.health.mode !== 'mask') {
+    findings.push({
+      code: 'mode-unknown',
+      severity: 'error',
+      message: 'Режим guard не подтверждён: нельзя гарантировать маскирование.',
+      remedy: 'Проверьте /health и config.json, затем перезапустите guard.',
     })
   }
   if (!status.profile.guarded) {
@@ -430,7 +482,7 @@ function normalize(
     port: typeof raw.port === 'number' ? raw.port : state.port,
     health,
     profile,
-    coverage: coverageOf(raw, state.coverAgents, state.enabled),
+    coverage: coverageOf(raw, state.coverAgents, state.enabled, health.mode),
     autostart: rawAutostart
       ? {
           exists: rawAutostart.exists === true,
@@ -498,7 +550,9 @@ function formatStatus(status: GuardStatus): string {
   }
   lines.push(
     'llm-guard: ' +
-      stateLabel(status.health.state) +
+      (status.health.state === 'verified' && status.health.mode !== 'mask'
+        ? (status.health.mode === 'audit' ? 'ТОЛЬКО ЖУРНАЛ, НЕ МАСКИРУЕТ' : 'РЕЖИМ НЕ ПОДТВЕРЖДЁН')
+        : stateLabel(status.health.state)) +
       (status.health.mode ? ' · ' + status.health.mode : '') +
       ' · :' +
       status.port,
@@ -536,12 +590,28 @@ function barFor(state: Runtime, health: Health): { text: string; tone: string; i
   if (!state.enabled) {
     return { text: 'guard: off', tone: 'neutral', icon: 'close', tooltip: 'llm-guard: защита выключена, запросы идут напрямую' }
   }
-  if (health.state === 'verified') {
+  if (health.state === 'verified' && health.mode === 'mask') {
     return {
       text: 'guard',
       tone: 'success',
       icon: 'check',
       tooltip: 'llm-guard: ' + healthLabel(health) + ' · :' + state.port,
+    }
+  }
+  if (health.state === 'verified' && health.mode === 'audit') {
+    return {
+      text: 'guard: audit',
+      tone: 'warning',
+      icon: 'warning',
+      tooltip: 'llm-guard: только журнал, трафик НЕ маскируется · :' + state.port,
+    }
+  }
+  if (health.state === 'verified') {
+    return {
+      text: 'guard: ?',
+      tone: 'warning',
+      icon: 'warning',
+      tooltip: 'llm-guard: режим guard не подтверждён · :' + state.port,
     }
   }
   if (health.state === 'foreign' || health.state === 'unverified') {
@@ -571,28 +641,32 @@ async function updateBar(state: Runtime, health: Health, allowNotify: boolean): 
       /* status bar is best-effort; the panel still shows the truth */
     }
   }
-  const previous = state.lastHealth
+  const previousMasked = state.lastHealth === 'verified' && state.lastMode === 'mask'
+  const nowMasked = health.state === 'verified' && health.mode === 'mask'
   state.lastHealth = health.state
+  state.lastMode = health.mode
   if (
     allowNotify &&
     state.enabled &&
-    previous === 'verified' &&
-    health.state !== 'verified' &&
+    previousMasked &&
+    !nowMasked &&
     !state.downNotified
   ) {
     state.downNotified = true
-    void notify(state, 'Guard перестал отвечать: запросы не уйдут без маскирования. Откройте панель llm-guard.')
+    void notify(state, 'Guard перестал маскировать: audit-режим или недоступность. Запросы не должны уходить без защиты. Откройте панель llm-guard.')
   }
-  if (health.state === 'verified') state.downNotified = false
+  if (nowMasked) state.downNotified = false
 }
 
 async function getHealth(state: Runtime, maxAge = 1500): Promise<Health> {
-  if (state.healthAt && Date.now() - state.healthAt <= maxAge) return state.health
+  const key = (state.dir ?? '') + '|' + state.port
+  if (state.healthAt && state.healthKey === key && Date.now() - state.healthAt <= maxAge) return state.health
   if (state.healthPromise) return state.healthPromise
   state.healthPromise = probe(state.dir, state.port)
     .then(health => {
       state.health = health
       state.healthAt = Date.now()
+      state.healthKey = key
       return health
     })
     .finally(() => {
@@ -727,6 +801,10 @@ async function setEnabled(state: Runtime, want: boolean, notifyResult = true): P
   try {
     await runCli(state.dir, want ? 'install' : 'uninstall', 30000)
     state.enabled = want
+    if (want) {
+      state.healthAt = 0
+      state.healthKey = null
+    }
     await state.orca.settings.set('enabled', want)
     if (want) startTimer(state)
     else stopTimer()
@@ -757,20 +835,21 @@ async function repair(state: Runtime): Promise<GuardStatus> {
   return getStatus(state)
 }
 
-async function loadWorkspaces(state: Runtime): Promise<WorkspaceRow[] | null> {
+async function loadWorkspaces(state: Runtime): Promise<WorkspaceList | null> {
   if (state.workspaces && Date.now() - state.workspacesAt < 10000) return state.workspaces
   if (state.workspacesPromise) return state.workspacesPromise
   state.workspacesPromise = state.orca.host
     .call('workspace.list', {})
     .then(result => {
-      const rows = (result as { workspaces?: unknown }).workspaces
-      if (!Array.isArray(rows)) return []
-      const list = rows.flatMap(row => {
+      const payload = result as { workspaces?: unknown; truncated?: unknown }
+      if (!Array.isArray(payload.workspaces)) return { rows: [], truncated: true }
+      const rows = payload.workspaces.flatMap(row => {
         if (!row || typeof row !== 'object') return []
         const r = row as Record<string, unknown>
         if (typeof r.id !== 'string' || typeof r.path !== 'string') return []
         return [{ id: r.id, path: r.path, hostId: typeof r.hostId === 'string' ? r.hostId : null }]
       })
+      const list = { rows, truncated: payload.truncated === true }
       state.workspaces = list
       state.workspacesAt = Date.now()
       return list
@@ -782,25 +861,26 @@ async function loadWorkspaces(state: Runtime): Promise<WorkspaceRow[] | null> {
   return state.workspacesPromise
 }
 
-async function isLocalWorkspace(state: Runtime, workspaceId: string | null): Promise<boolean> {
-  // A launch with no workspace cannot be checked reliably; the hook documentation says to leave it
-  // unchanged rather than guess. SSH, WSL and remote runtimes never receive loopback paths.
-  if (!workspaceId) return false
-  const rows = await loadWorkspaces(state)
-  if (!rows) return false
+async function localVerdict(state: Runtime, workspaceId: string | null): Promise<LocalVerdict> {
+  // A launch we cannot tie to a workspace is unknown, not remote. In strict mode unknown must deny:
+  // passing here is exactly the silent direct launch the plugin promises to prevent.
+  if (!workspaceId) return 'unknown'
+  const list = await loadWorkspaces(state)
+  if (!list) return 'unknown'
   // Orca's hook may name the workspace by its row id (`identity:wt2:…`) or by the worktree id
   // (`<repoId>::<path>`); accept both, matching the path in the second form.
   const pathFromId = workspaceId.includes('::') ? workspaceId.slice(workspaceId.indexOf('::') + 2) : null
-  const row = rows.find(item => item.id === workspaceId || (pathFromId !== null && item.path === pathFromId))
-  if (!row) return false
-  if (row.hostId && row.hostId !== 'local') return false
+  const row = list.rows.find(item => item.id === workspaceId || (pathFromId !== null && item.path === pathFromId))
+  if (!row) return 'unknown'
+  if (row.hostId && row.hostId !== 'local') return 'remote'
   const path = row.path.toLowerCase()
-  return !(
+  if (
     path.startsWith('\\\\wsl.localhost\\') ||
     path.startsWith('\\\\wsl$\\') ||
     path.startsWith('//wsl.localhost/') ||
     path.startsWith('//wsl$/')
-  )
+  ) return 'remote'
+  return 'local'
 }
 
 async function onLaunch(state: Runtime, event: {
@@ -815,12 +895,31 @@ async function onLaunch(state: Runtime, event: {
   env: Record<string, string>
 }) => unknown): Promise<unknown> {
   if (!state.enabled || !state.coverAgents) return
+  if (!Object.hasOwn(AGENT_ENV, event.agent)) return
   const env = AGENT_ENV[event.agent]
-  if (!env) return
-  if (!(await isLocalWorkspace(state, event.workspaceId))) return
+  const verdict = await localVerdict(state, event.workspaceId)
+  if (verdict === 'remote') return
+  if (verdict === 'unknown') {
+    if (state.strict) {
+      return {
+        deny:
+          'llm-guard: не удалось подтвердить, что workspace локальный; запуск без маскирования запрещён. ' +
+          'Откройте workspace в Orca или отключите «Не запускать агентов без guard».',
+      }
+    }
+    return
+  }
   const health = await getHealth(state, 1000)
-  if (health.state !== 'verified') {
-    if (state.strict) return { deny: DENY_REASON }
+  if (health.state !== 'verified' || health.mode !== 'mask') {
+    if (state.strict) {
+      const reason =
+        health.state === 'verified' && health.mode === 'audit'
+          ? 'llm-guard: guard в audit-режиме (только журнал, без маскирования); запуск запрещён. Переключите mode=mask и перезапустите guard.'
+          : health.state === 'verified'
+            ? 'llm-guard: режим guard не подтверждён; запуск без маскирования запрещён. Проверьте health и перезапустите guard.'
+            : DENY_REASON
+      return { deny: reason }
+    }
     return
   }
   return next({ ...event, env: { ...event.env, ...env(state.port) } })
@@ -912,9 +1011,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     strict: true,
     health: { state: 'down', mode: null, version: null, configHash: null },
     healthAt: 0,
+    healthKey: null,
     healthPromise: null,
     lastBar: '',
     lastHealth: null,
+    lastMode: null,
     downNotified: false,
     timer: null,
     applying: false,
@@ -942,6 +1043,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (initial.ok) {
     state.health = initial.health
     state.healthAt = Date.now()
+    state.healthKey = (state.dir ?? '') + '|' + state.port
     if (!state.enabled && initial.profile.managed && initial.profile.guarded) {
       state.enabled = true
       await state.orca.settings.set('enabled', true).catch(() => undefined)

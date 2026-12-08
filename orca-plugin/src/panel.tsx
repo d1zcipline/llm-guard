@@ -75,7 +75,7 @@ export function setup(ctx: PanelContext): () => void {
 function toneOf(status: GuardStatus): 'neutral' | 'success' | 'warning' | 'danger' {
   if (!status.ok) return 'danger'
   if (!status.enabled) return 'neutral'
-  if (status.health.state === 'verified') return 'success'
+  if (status.health.state === 'verified' && status.health.mode === 'mask') return 'success'
   if (status.health.state === 'down') return 'danger'
   return 'warning'
 }
@@ -83,7 +83,9 @@ function toneOf(status: GuardStatus): 'neutral' | 'success' | 'warning' | 'dange
 function labelOf(status: GuardStatus): string {
   if (!status.ok) return 'Ошибка'
   if (!status.enabled) return 'Выключено'
-  if (status.health.state === 'verified') return 'Защищено'
+  if (status.health.state === 'verified' && status.health.mode === 'mask') return 'Защищено'
+  if (status.health.state === 'verified' && status.health.mode === 'audit') return 'Только журнал'
+  if (status.health.state === 'verified') return 'Режим неизвестен'
   if (status.health.state === 'foreign') return 'Чужой процесс'
   if (status.health.state === 'unverified') return 'Не подтверждено'
   return 'Guard не отвечает'
@@ -121,7 +123,9 @@ function Coverage({ status }: { status: GuardStatus }) {
     <Stack gap="xs">
       <Row justify="between">
         <Text>Orca chat · DeepSeek API</Text>
-        <Badge tone={coverage.dshApi ? 'success' : 'warning'}>{coverage.dshApi ? 'защищено' : 'не покрыто'}</Badge>
+        <Badge tone={coverage.dshApi ? 'success' : 'warning'}>
+          {coverage.dshApi ? 'защищено' : status.enabled ? 'не маскирует' : 'не покрыто'}
+        </Badge>
       </Row>
       <Row justify="between">
         <Text>Терминальные агенты</Text>

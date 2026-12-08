@@ -56,6 +56,27 @@ test('switching protection off asks for confirmation before disabling', async ()
   await view.unmount()
 })
 
+
+
+test('audit mode is shown as a warning, not as protection', async () => {
+  const host = mockHost({
+    requests: {
+      'status.get': () => ({
+        status: guardStatus({
+          health: { state: 'verified', mode: 'audit', version: '2.7.0', configHash: 'x' },
+          coverage: { dshApi: false, dshAccount: false, accountReason: '', agents: ['claude'], agentsEnabled: true, pi: null },
+        }),
+      }),
+    },
+  })
+  const view = await mount(panel, { host })
+  await view.settled()
+  assert.ok(view.find({ text: 'Только журнал' }), 'warning label')
+  assert.ok(view.find({ text: 'не маскирует' }), 'coverage is not called protected')
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
 test('unconfigured state offers the guard directory input', async () => {
   const host = mockHost({
     requests: {

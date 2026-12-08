@@ -14,14 +14,16 @@ Orca-плагин: статус-бар, панель покрытия и защ�
 - **Тумблер**: включает/выключает launchd-джобу и managed-блок `acp`-профиля. Открытые чаты
   маршрут не перечитывают — нужен новый чат.
 - **Хук `agent.launch.before`**: подставляет `ANTHROPIC_BASE_URL` (Claude Code) и
-  `OPENAI_BASE_URL` (Codex) для локальных запусков. Если guard не подтверждён, запуск
-  отклоняется (`onError: "deny"`, fail-closed), а не уходит напрямую.
+  `OPENAI_BASE_URL` (Codex) только для подтверждённого локального workspace. Если guard не
+  подтверждён, работает в `audit`-режиме или workspace неизвестен (null/ошибка/усечённый список),
+  запуск отклоняется (`onError: "deny"`, fail-closed), а не уходит напрямую.
 
 ## Чего не делает
 
 - **DeepSeek Account не покрыт**: account-провайдер использует свой endpoint. Панель говорит это
   явно; для работы с секретами выбирайте модель DeepSeek API.
 - Не трогает WSL, SSH и удалённые хосты: loopback-guard там недоступен.
+- Не хукает восстановление сохранённой сессии (Orca не вызывает `agent.launch.before` при resume).
 - Не сканирует `/v1/tools/*` (passthrough в guard).
 - Не является границей против adversarial-агента: это защита от случайной утечки.
 
@@ -48,7 +50,8 @@ orca plugin install ./orca-plugin
 - `Не запускать агентов без guard` — fail-closed при недоступном guard.
 
 Если `config.json` ещё нет, выполните `make setup` в каталоге llm-guard (плагин не дублирует
-мастер upstream'ов).
+мастер upstream'ов). `guardDir` — только доверенный checkout: плагин запускает его
+`scripts/orca-install.mjs` с правами пользователя.
 
 ## Разработка
 

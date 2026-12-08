@@ -38,6 +38,21 @@ test('status reports a broken guard directory instead of guessing', async () => 
   await worker.deactivate()
 })
 
+
+
+test('a directory that is not a guard checkout is rejected before running it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'llm-guard-orca-fake-'))
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  writeFileSync(join(dir, 'scripts', 'orca-install.mjs'), 'process.stdout.write("{}")\n')
+  const host = mockHost({ settings: { guardDir: dir } })
+  const worker = await mountWorker(main, { host })
+  const answer = await worker.request('status.get')
+  assert.equal(answer.status.ok, false)
+  assert.equal(answer.status.code, 'guard-dir-invalid')
+  await worker.deactivate()
+  rmSync(dir, { recursive: true, force: true })
+})
+
 test('a local Claude launch is denied when the guard cannot be verified', async () => {
   const host = mockHost({
     settings: { enabled: true, guardDir: '/definitely/missing/llm-guard' },
@@ -167,9 +182,143 @@ test('a verified guard leaves WSL launches alone', async () => {
 
 
 
+
+
+test('strict mode denies a launch it cannot tie to a workspace', async () => {
+  const host = mockHost({
+    settings: { enabled: true, guardDir: '/definitely/missing/llm-guard' },
+    results: { 'workspace.list': workspaceList() },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  const decision = await worker.hooks.fire('agent.launch.before', {
+    agent: 'claude',
+    workspaceId: null,
+    workspaceKind: null,
+    command: 'claude',
+    env: {},
+  })
+  assert.equal(decision.kind, 'deny')
+  assert.match(decision.kind === 'deny' ? decision.reason : '', /workspace/)
+  await worker.deactivate()
+})
+
+test('strict mode denies an unknown workspace instead of passing it through', async () => {
+  const host = mockHost({
+    settings: { enabled: true, guardDir: '/definitely/missing/llm-guard' },
+    results: { 'workspace.list': workspaceList() },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  const decision = await worker.hooks.fire('agent.launch.before', {
+    agent: 'codex',
+    workspaceId: 'not-in-the-list',
+    workspaceKind: 'worktree',
+    command: 'codex',
+    env: {},
+  })
+  assert.equal(decision.kind, 'deny')
+  await worker.deactivate()
+})
+
+test('a remote workspace is left unchanged, not denied', async () => {
+  const host = mockHost({
+    settings: { enabled: true, guardDir: '/definitely/missing/llm-guard' },
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'remote', kind: 'folder', name: 'r', project: null, projectId: null, path: '/srv/w', branch: null, hostId: 'ssh:box' },
+        ],
+        truncated: false,
+      },
+    },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  const decision = await worker.hooks.fire('agent.launch.before', {
+    agent: 'claude',
+    workspaceId: 'remote',
+    workspaceKind: 'folder',
+    command: 'claude',
+    env: {},
+  })
+  assert.equal(decision.kind, 'continue')
+  await worker.deactivate()
+})
+
+test('an inherited property name is not treated as a known agent', async () => {
+  const host = mockHost({
+    settings: { enabled: true, guardDir: '/definitely/missing/llm-guard' },
+    results: { 'workspace.list': workspaceList() },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  const decision = await worker.hooks.fire('agent.launch.before', {
+    agent: 'constructor',
+    workspaceId: 'w1',
+    workspaceKind: 'worktree',
+    command: 'whatever',
+    env: {},
+  })
+  assert.equal(decision.kind, 'continue')
+  await worker.deactivate()
+})
+
+test('audit mode never injects a guard URL, even when health is verified', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'llm-guard-orca-audit-'))
+  const token = randomBytes(32).toString('hex')
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'llm-guard' }))
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  writeFileSync(join(dir, 'scripts', 'orca-install.mjs'), '')
+  writeFileSync(join(dir, '.guard-token'), token + '\n', { mode: 0o600 })
+  const server = createServer((req, res) => {
+    const challenge = String(req.headers['x-guard-challenge'] ?? '')
+    const proof = challenge ? createHmac('sha256', token).update(challenge).digest('hex') : null
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: true, guard: 'llm-guard', mode: 'audit', version: '2.7.0', authProof: proof }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ port }))
+  const host = mockHost({
+    settings: { enabled: true, guardDir: dir, coverAgents: true, strictAgentLaunch: true },
+    results: { 'workspace.list': workspaceList() },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  try {
+    const decision = await worker.hooks.fire('agent.launch.before', {
+      agent: 'claude',
+      workspaceId: 'w1',
+      workspaceKind: 'worktree',
+      command: 'claude',
+      env: {},
+    })
+    assert.equal(decision.kind, 'deny')
+    assert.match(decision.kind === 'deny' ? decision.reason : '', /audit/)
+  } finally {
+    await worker.deactivate()
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('adopts an existing CLI-managed route instead of showing protection off', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'llm-guard-orca-adopt-'))
   mkdirSync(join(dir, 'scripts'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'llm-guard' }))
   const payload = {
     port: 8787,
     state: 'verified',
@@ -187,11 +336,11 @@ test('adopts an existing CLI-managed route instead of showing protection off', a
   )
   const host = mockHost({ settings: { guardDir: dir } })
   const worker = await mountWorker(main, { host })
+  await worker.deactivate()
   assert.equal(host.data().settings.enabled, true, 'existing managed route is adopted')
   const bars = host.callsOf('statusBar.update') as { text?: string; tone?: string }[]
   assert.equal(bars.at(-1)?.text, 'guard')
   assert.equal(bars.at(-1)?.tone, 'success')
-  await worker.deactivate()
   rmSync(dir, { recursive: true, force: true })
 })
 
