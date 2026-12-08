@@ -44,7 +44,7 @@ function parseArgs(argv) {
       const value = argv[++i];
       if (!value) fail(arg + ' needs a value');
       if (arg === '--port') {
-        if (!/^\d+$/.test(value) || Number(value) > 65535) fail('--port must be an integer 0..65535');
+        if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) fail('--port must be an integer 1..65535');
         opts.port = Number(value);
       } else {
         opts[arg.slice(2)] = path.resolve(value);
@@ -102,10 +102,17 @@ function backupOnce(modelsPath) {
 function apply(opts) {
   const config = readJson(opts.config, 'guard config');
   const saved = fs.existsSync(opts.state) ? readJson(opts.state, 'saved state') : null;
-  // Reuse the port chosen by the previous apply (state.proxy) unless --port overrides it.
+  // Reuse the port chosen by the previous apply (state.proxy) unless --port overrides it. A config.port edit is
+  // not picked up automatically (the state is there for deliberate second instances), so at least name the drift.
   if (opts.port === undefined && saved?.proxy) {
     const savedPort = Number(new URL(saved.proxy).port);
-    if (Number.isInteger(savedPort) && savedPort > 0) opts.port = savedPort;
+    if (Number.isInteger(savedPort) && savedPort > 0) {
+      const configPort = Number(config.port);
+      if (Number.isInteger(configPort) && configPort > 0 && configPort !== savedPort) {
+        process.stderr.write('pi-routes: warning: saved route port :' + savedPort + ' differs from config.port :' + configPort + '; pass --port ' + configPort + ' to move the routes\n');
+      }
+      opts.port = savedPort;
+    }
   }
   const guarded = guardedProviders(config, opts);
   if (!guarded.length) fail('no routes with piProvider in ' + opts.config);

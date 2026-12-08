@@ -1,6 +1,6 @@
 # llm-guard — локальный LLM-прокси с маскированием секретов
 
-Reverse-proxy между DSH (или любым OpenAI/Anthropic-клиентом) и провайдером: детектит секреты/PII в исходящих запросах, заменяет их placeholder'ами `[[GUARD_TYPE_8-16hex]]` и восстанавливает реальные значения в ответах, включая SSE-стриминг и аргументы tool-call. Реальные креды не уходят провайдеру; инструменты агента получают реальные значения. Это защита от случайной утечки, не строгая граница от adversarial-агента.
+Reverse-proxy между DSH/Pi/Orca (или любым OpenAI/Anthropic-клиентом) и провайдером: детектит секреты/PII в исходящих запросах, заменяет их placeholder'ами `[[GUARD_TYPE_8-16hex]]` и восстанавливает реальные значения в ответах, включая SSE-стриминг и аргументы tool-call. Реальные креды не уходят провайдеру; инструменты агента получают реальные значения. Это защита от случайной утечки, не строгая граница от adversarial-агента.
 
 Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`). DSH-бандл: `index.js` + `cordis.patch.yml` (dsh ^0.2.3-alpha.2); `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
 
@@ -8,9 +8,10 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 Единый источник правды по каждой теме — профильный док; README только вводит в проект.
 - [AGENTS.md](AGENTS.md) — контракт агента.
 - [docs/architecture.md](docs/architecture.md) — поток данных, маршруты и коды ответов, детект, placeholder/vault-механика, SSE, покрытие полей.
-- [docs/operations.md](docs/operations.md) — запуск/остановка, полный справочник config, reuse ручного экземпляра, audit, интеграция DSH, fallback.
+- [docs/operations.md](docs/operations.md) — запуск/остановка, полный справочник config, reuse ручного экземпляра, audit, интеграция DSH, Orca.
+- [docs/orca-integration.md](docs/orca-integration.md) — Orca: launchd, патч `acp`-профиля, account-маршрут, границы.
 - [docs/security.md](docs/security.md) — модель угроз, границы защиты, vault trade-off, аутентификация reuse, остаточные риски.
-- [docs/testing.md](docs/testing.md) — карта 370 тестов, canary, правило regression.
+- [docs/testing.md](docs/testing.md) — карта 387 тестов, canary, правило regression.
 - [INSTALL.md](INSTALL.md) — короткий путь установки для DSH и Pi.
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
@@ -18,7 +19,7 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 - [CHANGELOG.md](CHANGELOG.md) — история релизов (Keep a Changelog, SemVer).
 
 ## Быстрый старт
-Два режима, могут сочетаться.
+Режимы (DSH-плагин, Orca, Pi, ручной запуск) могут сочетаться; прокси один на порт.
 
 ### DSH-плагин — пошагово
 1. **Установка:** Plugins → Add plugin → локальная директория пакета (или `plugin_manager install_bundle`). DSH сам пишет профиль; профильные файлы руками не редактируйте. Тумблер — в Plugins.
@@ -28,15 +29,26 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 
 Агенту в новой сессии доступны инструмент `llm_guard` (status/doctor/init-config/apply-overrides/remove-overrides) и skill `llm-guard-setup` — настройка без чтения исходников; override маршрутов автоматизируется только по явной просьбе. Прокси поднимается вместе с DSH и гасится при выгрузке; уже запущенный ручной экземпляр переиспользуется только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Смена config.json требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
 
+### Orca (DSH-чат)
+Orca запускает DSH с профилем `acp`; `make orca-install` пишет launchd-джобу (guard поднимается при логине и перезапускается после падения) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, который переводит на прокси только строку `llm-deepseek` (DeepSeek API). `DEEPSEEK_BASE_URL` не используется: он двигает и account-маршрут и ломает DeepSeek Account.
+```sh
+make orca-install
+make orca-status     # plist loaded, acp patch guarded, guard verified
+make orca-off
+```
+Managed-блок также задаёт статический `models` (DeepSeek V4.1 Flash / V4 Pro / V4 Flash): при `baseURL` не на официальном origin DSH отключает официальный model listing, и без списка в пикере Orca остаётся только `deepseek-v4-flash`. После установки откройте новую сессию — открытые сессии патч не перечитывают.
+Покрыт только маршрут **DeepSeek API** (`deepseek-official`): в пикере Orca это модели «DeepSeek API». **DeepSeek Account** (`deepseek-account`) идёт на account-эндпоинты напрямую и не маскируется — для работы с секретами выбирайте API-модель. Фоллбэка нет: если guard не запущен, защищённые запросы падают (fail-closed), а не уходят в обход. Детали — `docs/operations.md` §Orca.
+
 ### Вручную (Rex/любой терминал)
 `cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:
 ```
 make setup            # интерактивно/флагами: валидный config.json + backup предыдущего
 make start            # слушает 127.0.0.1:8787 (config.port), foreground; остановить — Ctrl+C
 make health           # проверка (при другом port: make health PORT=8788)
-make doctor           # конфиг + health + маршруты DSH/Pi + находки с рецептами
+make doctor           # конфиг + health + маршруты DSH/Pi/Orca + находки с рецептами
 make canary           # маскирование/restore на обоих протоколах без ключей
-make test             # 370 тестов (ядро + Pi-extension); make quick — быстрая юнит-петля
+make orca-install     # launchd + патч acp-профиля для Orca; orca-status / orca-off
+make test             # 387 тестов (ядро + Pi-extension + Orca); make quick — быстрая юнит-петля
 make clean            # сносит test/.tmp (per-run конфиги и mock-логи прогонов)
 ```
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
@@ -72,9 +84,9 @@ make pi-install      # symlink в ~/.pi/agent/extensions/llm-guard + прове�
 make pi-on           # привязать провайдеров Pi к маршрутам guard
 make pi-uninstall    # убрать symlink (models.json не трогает — для этого make pi-off)
 ```
-`pi-install` идемпотентен, не перезаписывает чужую директорию и генерирует `pi-extension/config.json` без порта: порт берётся из `config.json` guard (если в конфиге расширения `port` не задан явно), поэтому расширение и `make pi-on` не расходятся. Альтернатива — штатный пакетный путь Pi: `pi install "$PWD"` (manifest `pi.extensions` в `package.json`) или `make pi-install --package`; откат — `pi remove "$PWD"`. Файл настроек — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`, `guardConfig`, `auditFile`, таймауты); шаблон — `config.example.json`. Порт расширение использует только после challenge-response proof с `<dir>/.guard-token`: чужой процесс с поддельным health логируется как `foreign process`, показывается ошибкой и не убивается, а `guard up` не пишется. Команды в Pi: `/guard` (health, `verified=yes/no`, число активных сессий, owner), `/guard setup` (диагноз: конфиг, `piProvider`, совпадение порта, состояние guard), `/guard on|off` (маршруты без терминала), `/guard restart` (применить правку `config.json`; vault очищается). Команда даёт TAB-дополнение подкоманд, а состояние guard видно в футере Pi (`llm-guard :<port> up|down`, очищается при выходе). Лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log` (0600).
+`pi-install` идемпотентен, не перезаписывает чужую директорию и генерирует `pi-extension/config.json` без порта: порт берётся из `config.json` guard (если в конфиге расширения `port` не задан явно), поэтому расширение и `make pi-on` не расходятся. Альтернатива — штатный пакетный путь Pi: `pi install "$PWD"` (manifest `pi.extensions` в `package.json`) или `make pi-install --package`; откат — `pi remove "$PWD"`. Файл настроек — `pi-extension/config.json` (`dir`, `port`, `node`, `manage`, `models`, `guardConfig`, `auditFile`, таймауты); шаблон — `config.example.json`. Порт расширение использует только после challenge-response proof с `<dir>/.guard-token`: чужой процесс с поддельным health логируется как `foreign process`, показывается ошибкой и не убивается, а `guard up` не пишется. Команды в Pi: `/guard` (health, `verified=yes/no`, число активных сессий, owner), `/guard setup` (диагноз: конфиг, `piProvider`, совпадение порта, состояние guard), `/guard on|off` (маршруты без терминала), `/guard restart` (применить правку `config.json`; vault очищается). Команда даёт TAB-дополнение подкоманд, а состояние guard видно в футере Pi (`llm-guard :<port> up|unverified|down`, очищается при выходе). Лог — `$TMPDIR/llm-guard-pi-<uid>-<port>/guard.log` (0600).
 ## Безопасность — кратко
-- Значения секретов и auth-заголовки НИКОГДА не логируются: audit.jsonl — только типы/счётчики/placeholder-id.
+- Значения секретов и auth-заголовки НИКОГДА не логируются: audit.jsonl — только метаданные (типы/счётчики/пути/статусы/placeholder-id).
 - Vault в памяти и капнут по размеру; перезапуск теряет карту (рестарт между сессиями рекомендуется). Eviction и trade-off — `docs/security.md`.
 - Reuse ручного экземпляра — только при challenge-response proof от `.guard-token` (HMAC по свежему nonce); токен по сети не передаётся. Механика и принятые остатки — `docs/security.md`.
 - Health — публичный `{ok, guard, version, mode, configHash}`; `configHash` — fingerprint нормализованного конфига, не секрет и не значения `secretFiles`.
@@ -82,4 +94,4 @@ make pi-uninstall    # убрать symlink (models.json не трогает —
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты; энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-370 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+387 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, Orca patch/plist/doctor, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.

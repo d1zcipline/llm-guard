@@ -177,11 +177,61 @@ test('a DSH profile pointing at the guard counts as a guarded route', async (t) 
   fs.mkdirSync(path.join(profiles, 'desktop'), { recursive: true });
   created.push(profiles);
   fs.writeFileSync(path.join(profiles, 'desktop', 'cordis.patch.yml'), `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}\n`);
-
   const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /route: dsh:desktop guarded/);
   assert.doesNotMatch(res.stdout, /unprotected/);
+});
+
+test('a profile port that only starts with config.port is not guarded', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('dsh-prefix-token');
+  const configPath = writeConfig('dsh-prefix.json', guardConfig(port, { auditFile: tmpFile('dsh-prefix-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const profiles = path.join(tmpDir, `${runId}-prefix-profiles`);
+  fs.mkdirSync(path.join(profiles, 'desktop'), { recursive: true });
+  created.push(profiles);
+  fs.writeFileSync(path.join(profiles, 'desktop', 'cordis.patch.yml'), `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}0\n`);
+
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /route: dsh:desktop direct/);
+  assert.match(res.stdout, /\[warn\] unprotected/);
+});
+
+test('the Orca acp profile patch pointing at the guard counts as a guarded route', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('orca-token');
+  const configPath = writeConfig('orca.json', guardConfig(port, { auditFile: tmpFile('orca-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const profiles = path.join(tmpDir, `${runId}-orca-profiles`);
+  fs.mkdirSync(path.join(profiles, 'acp'), { recursive: true });
+  created.push(profiles);
+  fs.writeFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), `- id: llm-deepseek\n  config:\n    baseURL: http://127.0.0.1:${port}\n`);
+
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, new RegExp('route: dsh:acp guarded http://127.0.0.1:' + port));
+  assert.doesNotMatch(res.stdout, /unprotected/);
+});
+
+test('an Orca acp patch pointing elsewhere is reported as unprotected', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('orca-direct-token');
+  const configPath = writeConfig('orca-direct.json', guardConfig(port, { auditFile: tmpFile('orca-direct-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const profiles = path.join(tmpDir, `${runId}-orca-direct-profiles`);
+  fs.mkdirSync(path.join(profiles, 'acp'), { recursive: true });
+  created.push(profiles);
+  fs.writeFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), '- id: llm-deepseek\n  config:\n    baseURL: https://api.deepseek.com\n');
+
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /route: dsh:acp direct https:\/\/api\.deepseek\.com/);
+  assert.match(res.stdout, /\[warn\] unprotected/);
 });
 
 test('doctor --json is machine-readable and never prints the token', async (t) => {

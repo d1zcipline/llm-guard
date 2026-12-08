@@ -4,10 +4,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, guardTokenPath, readGuardToken, configHashOf } from '../src/config.js';
 import { probeGuardWithRetry } from '../src/probe.js';
 import { doctorFindings } from '../src/doctor.js';
+import { ORCA_LABEL } from '../src/orca.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -94,10 +96,30 @@ function dshRoutes(port) {
     if (!entry.isDirectory()) continue;
     let text;
     try { text = fs.readFileSync(path.join(opts.profiles, entry.name, 'cordis.patch.yml'), 'utf8'); } catch { continue; }
-    const count = text.split(root).length - 1;
-    if (count > 0) routes.push({ route: 'dsh:' + entry.name, baseURL: root, guarded: true, occurrences: count });
+    // Port 61340 must not match 613400: count only occurrences not followed by another digit.
+    let count = 0;
+    for (let at = text.indexOf(root); at !== -1; at = text.indexOf(root, at + 1)) {
+      if (!/[0-9]/.test(text.charAt(at + root.length))) count++;
+    }
+    if (count > 0) { routes.push({ route: 'dsh:' + entry.name, baseURL: root, guarded: true, occurrences: count }); continue; }
+    // A patch with a non-guard baseURL is still a route worth naming: it explains an otherwise silent `unprotected`.
+    const direct = /^\s*baseURL:\s*['"]?([^'"\s]+)['"]?\s*$/m.exec(text);
+    if (direct) routes.push({ route: 'dsh:' + entry.name, baseURL: direct[1], guarded: false });
   }
   return routes;
+}
+
+// Orca keeps its DSH chat on the shared harness home; the managed `acp` patch is the route. The account route is
+// deliberately untouched and cannot be detected from here.
+function orcaAutostartFinding(hasRoute) {
+  if (!opts.dsh || !hasRoute || process.platform !== 'darwin') return null;
+  const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', ORCA_LABEL + '.plist');
+  if (!fs.existsSync(plist)) {
+    return { severity: 'warn', code: 'orca-autostart-missing', message: 'Orca route is configured but no launchd job starts the guard with Orca', remedy: 'make orca-install' };
+  }
+  const loaded = spawnSync('launchctl', ['print', 'gui/' + (process.getuid?.() ?? 0) + '/' + ORCA_LABEL], { encoding: 'utf8' }).status === 0;
+  if (loaded) return null;
+  return { severity: 'warn', code: 'orca-autostart-missing', message: 'Orca launchd job is installed but not loaded; the guard will not start with Orca', remedy: 'make orca-install (or launchctl bootstrap the job)' };
 }
 
 let cfg = null;
@@ -120,6 +142,7 @@ if (!token) {
 }
 
 const routes = [...piRoutes(), ...dshRoutes(port)];
+const autostart = orcaAutostartFinding(routes.some(route => route.route === 'dsh:acp' && route.guarded));
 if (unverified) {
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
   findings.push({ severity: 'warn', code: 'unverified', message: 'guard answers but ' + opts.token + ' is not readable, so this check cannot verify it', remedy: 'restart the guard to recreate the token file, or pass --token <file>' });
@@ -132,6 +155,7 @@ if (unverified) {
     configHash: cfg ? configHashOf(cfg) : null,
   }));
 }
+if (autostart) findings.push(autostart);
 
 const summary = {
   configPath: opts.config,

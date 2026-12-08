@@ -1,6 +1,6 @@
 # Тестирование llm-guard (и самой обвязки)
 
-По курсу Harness_ru: тестируем не продукт, а обвязку. `make test` — 370 тестов (348 ядра + 22 Pi-extension), без сетевых вызовов к модели (mock-upstream).
+По курсу Harness_ru: тестируем не продукт, а обвязку. `make test` — 387 тестов (363 ядра + 24 Pi-extension), без сетевых вызовов к модели (mock-upstream).
 
 ## Карта тестов
 - detect.test.js — правила, vault, энтропия, allowlist, приоритеты. FP-проверка ручная (корпуса в репозитории нет).
@@ -27,7 +27,8 @@
 - core-round4.test.js — тела больше `MAX_NORM_INPUT` нормализуются чанками (обфускация не обходит детект), ASCII идёт быстрым путём, токены на границе чанка, холодный restore-store.
 - sse-round3.test.js — не-data кадры и префиксы, поля вне `choices[].delta` (SSE2-1/2), обрезанный поток без половины placeholder (SSE2-3), отсутствующий `index`, кап каналов, backpressure/stall, `[DONE]` с хвостом, `__proto__`.
 - plugin-ops.test.js — инструмент `llm_guard`: `init-config` (0600, без перезаписи), понятная ошибка без конфига, `routeSummary`, doctor-находки через инструмент, `apply-overrides` без `configEditor`/с ним, `remove-overrides`.
-- doctor.test.js — `make doctor`: configHash стабилен по порядку ключей, находка config-drift (health несёт fingerprint запущенного конфига), CLI-кейсы (нет конфига → exit 1, fail-closed на мёртвом порту, verified guard → exit 0, DSH-профиль считается guard-маршрутом, `--json` без токена).
+- orca.test.js — Orca-адаптер без I/O: managed-блок `acp`-патча (замена `[]`, append к чужим строкам, отказ при своей `llm-deepseek`, идемпотентность, remove с возвратом `[]`), `profileRoute` guarded/direct, plist с экранированием и `KeepAlive`.
+- doctor.test.js — `make doctor`: configHash стабилен по порядку ключей, находка config-drift (health несёт fingerprint запущенного конфига), CLI-кейсы (нет конфига → exit 1, fail-closed на мёртвом порту, verified guard → exit 0, DSH-профиль и Orca `acp` считаются guard-маршрутом, прямой baseURL — `direct` + `unprotected`, `--json` без токена).
 - canary.test.js — `make canary`: маскирование у upstream и restore в ответе на обоих протоколах, SSE-порядок, exit 0.
 - setup.test.js — `make setup`: валидный конфиг из флагов (0600), отказ без `--force`, backup 0600 и сохранение незатронутых настроек, невалидный upstream → файл не тронут.
 - pi-extension/test/install.test.js — `make pi-install`: symlink, сгенерированный конфиг без порта, идемпотентность, отказ от чужой директории/чужого symlink, `--dry-run`, `--uninstall` не трогает models.json.

@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startServer } from '../../src/server.js';
+import { guardServerArgs } from '../index.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const extensionSource = path.join(here, '..', 'index.ts');
@@ -22,6 +23,11 @@ function tmpDir(prefix) {
   return dir;
 }
 process.on('exit', () => { for (const dir of tmpDirs) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } } });
+
+// Runtime credential for every extension instance in this suite: never the repo-root .guard-token (R4-REV-03).
+const testTokenFile = path.join(tmpDir('llm-guard-pi-token-'), '.guard-token');
+fs.writeFileSync(testTokenFile, 'f'.repeat(64), { mode: 0o600 });
+process.env.LLM_GUARD_TOKEN_FILE = testTokenFile;
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -145,7 +151,7 @@ test('startIfNeeded leaves a foreign process alone and does not spawn a second o
   }
 });
 
-test('a real guard holding the repo token verifies', async () => {
+test('a real guard holding the configured token verifies', async () => {
   const port = await freePort();
   fs.rmSync(runtimeDir(port), { recursive: true, force: true });
   const auditFile = path.join(tmpDir('llm-guard-pi-audit-'), 'audit.jsonl');
@@ -154,7 +160,7 @@ test('a real guard holding the repo token verifies', async () => {
     mode: 'mask',
     upstreams: { anthropic: { baseURL: 'http://127.0.0.1:1' }, openai: { baseURL: 'http://127.0.0.1:1' } },
     auditFile,
-  }, { tokenFile: path.join(repoRoot, '.guard-token') });
+  }, { tokenFile: testTokenFile });
   try {
     const extension = await loadExtension(extensionDir({ port, dir: repoRoot }));
     const { pi, handlers, commands } = fakePi();
@@ -179,8 +185,10 @@ test('an unreadable token file leaves the instance unverified', async () => {
   const port = await freePort();
   fs.rmSync(runtimeDir(port), { recursive: true, force: true });
   const squatted = await squatter(port);
+  const previousToken = process.env.LLM_GUARD_TOKEN_FILE;
+  process.env.LLM_GUARD_TOKEN_FILE = path.join(tmpDir('llm-guard-pi-missing-token-'), '.guard-token');
   try {
-    // No .guard-token in the configured dir: the extension cannot authenticate anything on the port.
+    // No token at the configured path: the extension cannot authenticate anything on the port.
     const extension = await loadExtension(extensionDir({ port, dir: tmpDir('llm-guard-pi-nodir-') }));
     const { pi, handlers } = fakePi();
     const { ctx, notes } = fakeContext();
@@ -192,6 +200,7 @@ test('an unreadable token file leaves the instance unverified', async () => {
     assert.doesNotMatch(log, /guard up/);
     assert.equal(notes.some(n => n.level === 'error'), true);
   } finally {
+    process.env.LLM_GUARD_TOKEN_FILE = previousToken;
     await closeServer(squatted);
     fs.rmSync(runtimeDir(port), { recursive: true, force: true });
   }
@@ -265,8 +274,14 @@ test('routes pointing at another port are reported instead of silently not start
 test('/guard setup reports config, routes and guard state', async () => {
   const port = await freePort();
   fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  const guardConfig = path.join(tmpDir('llm-guard-pi-setup-cfg-'), 'config.json');
+  fs.writeFileSync(guardConfig, JSON.stringify({
+    port,
+    mode: 'mask',
+    routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com', piProvider: 'deepseek' } },
+  }));
   try {
-    const extension = await loadExtension(extensionDir({ port, dir: repoRoot }));
+    const extension = await loadExtension(extensionDir({ port, dir: repoRoot, config: { guardConfig } }));
     const { pi, commands } = fakePi();
     const { ctx, notes } = fakeContext();
     extension(pi);
@@ -342,4 +357,36 @@ test('/guard offers TAB completion for its subcommands', async () => {
   assert.deepEqual(completion('re'), [{ value: 'restart', label: 'restart' }]);
   assert.deepEqual(completion('').map(item => item.value), ['status', 'setup', 'on', 'off', 'restart']);
   assert.equal(completion('zzz'), null);
+});
+
+test('/guard setup warns when the verified guard runs in audit mode', async () => {
+  const port = await freePort();
+  fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  const guardConfig = path.join(tmpDir('llm-guard-pi-audit-cfg-'), 'config.json');
+  fs.writeFileSync(guardConfig, JSON.stringify({ port, mode: 'audit', routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com', piProvider: 'deepseek' } } }));
+  const auditFile = path.join(tmpDir('llm-guard-pi-audit-log-'), 'audit.jsonl');
+  const guard = await startServer({
+    port,
+    mode: 'audit',
+    upstreams: { anthropic: { baseURL: 'http://127.0.0.1:1' }, openai: { baseURL: 'http://127.0.0.1:1' } },
+    auditFile,
+  }, { tokenFile: testTokenFile });
+  try {
+    const extension = await loadExtension(extensionDir({ port, dir: repoRoot, config: { guardConfig } }));
+    const { pi, commands } = fakePi();
+    const { ctx, notes } = fakeContext();
+    extension(pi);
+    await commands.get('guard').handler('setup', ctx);
+    assert.match(notes.at(-1).text, /guard=up verified mode=audit/);
+    assert.equal(notes.at(-1).level, 'warning');
+  } finally {
+    await guard.close();
+    fs.rmSync(runtimeDir(port), { recursive: true, force: true });
+  }
+});
+
+test('the spawned guard receives its config path and port', () => {
+  assert.deepEqual(guardServerArgs('/x/config.json', 9000, '/tmp/audit.jsonl'), [
+    'src/server.js', '/x/config.json', '--port', '9000', '--audit-file', '/tmp/audit.jsonl',
+  ]);
 });

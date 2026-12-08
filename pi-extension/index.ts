@@ -25,7 +25,8 @@ function resolveGuardDir() {
   return path.resolve(extensionDir, '..');
 }
 const guardDir = resolveGuardDir();
-const guardConfigPath = config.guardConfig || path.join(guardDir, 'config.json');
+// Relative guardConfig is resolved from the guard directory, like every other path the extension hands to the server.
+const guardConfigPath = config.guardConfig ? path.resolve(guardDir, config.guardConfig) : path.join(guardDir, 'config.json');
 
 // One port for both halves of the wiring: pi-routes writes models.json with the guard config's port, so a fresh
 // install must not start here on a different one — the guard would run but nobody would call it (fail-closed).
@@ -53,11 +54,19 @@ const lockFile = path.join(runtimeDir, 'start.lock');
 const stopLockFile = path.join(runtimeDir, 'stop.lock');
 const logFile = path.join(runtimeDir, 'guard.log');
 // The token file is the only proof of ownership: whoever cannot read it cannot answer a challenge.
-const tokenFile = path.join(guardDir, '.guard-token');
+// LLM_GUARD_TOKEN_FILE isolates tests/containers exactly as it does for the server and the DSH plugin.
+const tokenFile = process.env.LLM_GUARD_TOKEN_FILE
+  ? path.resolve(guardDir, process.env.LLM_GUARD_TOKEN_FILE)
+  : path.join(guardDir, '.guard-token');
 const GUARD_TOKEN_RE = /^[0-9a-f]{64}$/i;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const execFileAsync = promisify(execFile);
+
+// The server takes the config path positionally; without it the guard reads <guardDir>/config.json instead of guardConfig.
+export function guardServerArgs(configPath: string, port: number, auditFile: string): string[] {
+  return ['src/server.js', configPath, '--port', String(port), '--audit-file', auditFile];
+}
 let logFileSecured = false;
 function log(message) {
   try {
@@ -98,9 +107,9 @@ async function probe() {
     });
     const body = await response.json();
     if (body?.ok !== true || body?.guard !== 'llm-guard') return { up: false, verified: false };
-    if (!token) return { up: true, verified: false, reason: 'token' };
+    if (!token) return { up: true, verified: false, reason: 'token', mode: body.mode };
     const expected = createHmac('sha256', token).update(challenge).digest('hex');
-    return { up: true, verified: proofMatches(expected, body.authProof) };
+    return { up: true, verified: proofMatches(expected, body.authProof), mode: body.mode };
   } catch { return { up: false, verified: false }; }
 }
 
@@ -205,7 +214,7 @@ async function startIfNeeded(ctx) {
     log('starting ' + guardDir + ' on ' + port);
     // Separate audit file from DSH's guard: two writers and a 10MB rotation race otherwise corrupt the log.
     const auditFile = config.auditFile ? path.resolve(guardDir, config.auditFile) : path.join(guardDir, 'audit-pi-' + port + '.jsonl');
-    const child = spawn(config.node || process.execPath, ['src/server.js', '--port', String(port), '--audit-file', auditFile], {
+    const child = spawn(config.node || process.execPath, guardServerArgs(guardConfigPath, port, auditFile), {
       cwd: guardDir,
       detached: true,
       stdio: ['ignore', fd, fd],
@@ -357,9 +366,9 @@ async function setupReport(ctx: ExtensionCommandContext) {
     'config=' + (cfg ? 'ok' : 'НЕ НАЙДЕН: ' + guardConfigPath),
     'piProviders=' + (routes.length ? routes.map(([name, route]) => name + '->' + route.piProvider).join(',') : 'нет (make pi-on нечего привязывать)'),
     routing,
-    'guard=' + (state.verified ? 'up verified' : state.up ? 'up unverified' : 'down'),
+    'guard=' + (state.verified ? 'up verified mode=' + (state.mode ?? '?') : state.up ? 'up unverified' : 'down'),
   ];
-  const healthy = Boolean(cfg) && state.verified && routes.length > 0 && ports.includes(port);
+  const healthy = Boolean(cfg) && state.verified && state.mode === 'mask' && routes.length > 0 && ports.includes(port);
   setGuardStatus(ctx, guardStateText(state));
   notify(ctx, 'llm-guard setup: ' + lines.join('; ') + '; log=' + logFile, healthy ? 'info' : 'warning');
 }
@@ -455,10 +464,10 @@ export default function (pi: ExtensionAPI) {
           const active = activeSessions();
           let owner = 'manual/external';
           try { owner = 'managed pid=' + JSON.parse(fs.readFileSync(ownerFile, 'utf8')).pid; } catch { /* none */ }
-          const status = state.verified ? 'up' : state.up ? 'up-unverified' : 'down';
+          const status = state.verified ? 'up mode=' + (state.mode ?? '?') : state.up ? 'up-unverified' : 'down';
           const text = 'llm-guard :' + port + ' ' + status + '; verified=' + (state.verified ? 'yes' : 'no') + '; sessions=' + active.length + '; ' + owner + '; log=' + logFile;
           setGuardStatus(ctx, guardStateText(state));
-          ctx.ui.notify(text, state.verified ? 'info' : 'warning');
+          ctx.ui.notify(text, state.verified && state.mode === 'mask' ? 'info' : 'warning');
         } catch (error) {
           log('command error: ' + (error?.stack || error));
         }

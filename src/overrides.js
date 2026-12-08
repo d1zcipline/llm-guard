@@ -1,8 +1,22 @@
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 
+const LOOPBACK = '(?:127\\.0\\.0\\.1|localhost|\\[::1\\])';
+// A named route is a guard route on any port (a second instance is still a guard); the root form is this instance.
+const NAMED_GUARD_RE = new RegExp('^http://' + LOOPBACK + ':\\d+/r/[a-z][a-z0-9-]{0,31}(?:/v1)?/?$');
+// Our own override target (with or without the /v1 path): seeing it again means the saved "previous" is the original.
+const LOCAL_GUARD_ROOT_RE = new RegExp('^http://' + LOOPBACK + ':\\d+(?:/v1)?/?$');
+
+function guardedUrl(baseURL, port) {
+  if (typeof baseURL !== 'string') return false;
+  return new RegExp('^http://' + LOOPBACK + ':' + Number(port) + '(?:/v1)?/?$').test(baseURL) || NAMED_GUARD_RE.test(baseURL);
+}
+
+function originOf(url) {
+  try { return new URL(url).origin; } catch { return null; }
+}
+
 // Which provider routes point at the guard. configs: live row configs [{id, config, override}].
 export function routeSummary(configs, port) {
-  const root = `http://127.0.0.1:${port}`;
   const routes = [];
   for (const { id, config } of configs ?? []) {
     if (id === 'llm-deepseek') routes.push({ route: id, baseURL: config?.baseURL ?? null });
@@ -10,7 +24,7 @@ export function routeSummary(configs, port) {
       for (const [name, p] of Object.entries(config?.providers ?? {})) routes.push({ route: `${id}:${name}`, baseURL: p?.baseURL ?? null });
     }
   }
-  return routes.map(r => ({ ...r, guarded: r.baseURL === root || r.baseURL === `${root}/v1` }));
+  return routes.map(r => ({ ...r, guarded: guardedUrl(r.baseURL, port) }));
 }
 
 const OPENAI_APIS = new Set(['openai-completions', 'openai-responses']);
@@ -24,20 +38,31 @@ export function overridePlan(configs, port, routes) {
     if (id === 'llm-deepseek') {
       if (want && !want.has(id)) continue;
       const previous = config?.baseURL ?? null;
-      if (previous === root) { plan.push({ route: id, skip: 'already guarded' }); continue; }
-      plan.push({ route: id, entryId: id, url: root, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
+      if (guardedUrl(previous, port)) { plan.push({ route: id, skip: 'already guarded' }); continue; }
+      plan.push({ route: id, entryId: id, protocol: 'anthropic', url: root, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
     }
     if (id === 'llm-pi-ai') {
       for (const [name, p] of Object.entries(config?.providers ?? {})) {
         const route = `${id}:${name}`;
         if (want && !want.has(route)) continue;
-        const url = p?.api === 'anthropic-messages' ? root : OPENAI_APIS.has(p?.api) ? `${root}/v1` : null;
-        if (!url) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
+        const protocol = p?.api === 'anthropic-messages' ? 'anthropic' : OPENAI_APIS.has(p?.api) ? 'openai' : null;
+        if (!protocol) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
+        const url = protocol === 'anthropic' ? root : `${root}/v1`;
         const previous = p?.baseURL ?? null;
-        if (previous === url) { plan.push({ route, skip: 'already guarded' }); continue; }
+        if (guardedUrl(previous, port)) { plan.push({ route, skip: 'already guarded' }); continue; }
         const own = Object.hasOwn((override ?? {}).providers ?? {}, name) && Object.hasOwn((override ?? {}).providers?.[name] ?? {}, 'baseURL');
-        plan.push({ route, entryId: id, provider: name, url, previous, own });
+        plan.push({ route, entryId: id, provider: name, protocol, url, previous, own });
       }
+    }
+  }
+  // One guard instance forwards a protocol to exactly one configured upstream: routing two different hosts through
+  // it would send one provider's key to the other provider's host. Refuse instead of silently crossing providers.
+  const changes = plan.filter(p => !p.skip);
+  for (const protocol of new Set(changes.map(p => p.protocol))) {
+    const group = changes.filter(p => p.protocol === protocol);
+    const origins = new Set(group.map(p => originOf(p.previous)).filter(Boolean));
+    if (origins.size > 1) {
+      for (const p of group) p.skip = 'providers use different hosts; configure routes.<name> and use /r/<name> URLs';
     }
   }
   return plan;
@@ -64,7 +89,12 @@ export async function applyOverrides({ editor, configs, port, routes, stateFile 
   const changes = plan.filter(p => !p.skip);
   if (!changes.length) return { applied: [], skipped };
   const state = readState(stateFile);
-  for (const p of changes) state[p.route] = { previous: p.previous, own: p.own };
+  for (const p of changes) {
+    // A re-apply after a port change sees our own previous guard URL as the provider's current value; overwriting
+    // the saved original here would make remove-overrides restore a dead guard URL instead of the provider.
+    const saved = state[p.route];
+    if (!saved || !LOCAL_GUARD_ROOT_RE.test(p.previous)) state[p.route] = { previous: p.previous, own: p.own };
+  }
   writeState(stateFile, state);
   const applied = [];
   for (const p of changes) {

@@ -98,6 +98,20 @@ test('routeSummary marks only guard-pointing provider routes as guarded', () => 
   assert.deepEqual(routeSummary([{ id: 'llm-deepseek', config: {} }], PORT), [{ route: 'llm-deepseek', baseURL: null, guarded: false }]);
 });
 
+test('routeSummary accepts a named /r/ guard route on any port', () => {
+  const named = [{
+    id: 'llm-pi-ai',
+    config: { providers: {
+      ds: { api: 'openai-completions', baseURL: 'http://127.0.0.1:8788/r/deepseek/v1' },
+      other: { api: 'openai-completions', baseURL: 'http://127.0.0.1:8788/v1' },
+    } },
+  }];
+  assert.deepEqual(routeSummary(named, PORT).map(r => [r.route, r.guarded]), [
+    ['llm-pi-ai:ds', true],
+    ['llm-pi-ai:other', false],
+  ]);
+});
+
 test('doctor: config error and foreign port are errors with remedies', () => {
   const f = doctorFindings({ health: null, cfg: { port: PORT }, routes: [], configError: 'config file not found: x' });
   assert.equal(f[0].code, 'config');
@@ -260,8 +274,8 @@ function overrideRows() {
   return {
     'llm-deepseek': { config: { baseURL: 'https://api.deepseek.com', apiKeyEnv: 'DEEPSEEK_API_KEY' }, override: { baseURL: 'https://api.deepseek.com', apiKeyEnv: 'DEEPSEEK_API_KEY' } },
     'llm-pi-ai': {
-      config: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', models: [{ id: 'm' }] }, anth: { api: 'anthropic-messages', baseURL: 'https://api.anthropic.com' }, noapi: { baseURL: 'https://x.example' }, guarded: { api: 'openai-completions', baseURL: `${ROOT}/v1` } } },
-      override: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', models: [{ id: 'm' }] }, anth: { api: 'anthropic-messages', baseURL: 'https://api.anthropic.com' }, noapi: { baseURL: 'https://x.example' }, guarded: { api: 'openai-completions', baseURL: `${ROOT}/v1` } } },
+      config: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', models: [{ id: 'm' }] }, anth: { api: 'anthropic-messages', baseURL: 'https://api.deepseek.com/anthropic' }, noapi: { baseURL: 'https://x.example' }, guarded: { api: 'openai-completions', baseURL: `${ROOT}/v1` } } },
+      override: { providers: { gw: { api: 'openai-completions', baseURL: 'https://gw.example/v1', models: [{ id: 'm' }] }, anth: { api: 'anthropic-messages', baseURL: 'https://api.deepseek.com/anthropic' }, noapi: { baseURL: 'https://x.example' }, guarded: { api: 'openai-completions', baseURL: `${ROOT}/v1` } } },
     },
   };
 }
@@ -279,6 +293,41 @@ test('overridePlan picks configurable routes, skips guarded and unknown protocol
   assert.match(byRoute['llm-pi-ai:guarded'].skip, /guarded/);
   const filtered = overridePlan(configsOf(editor), PORT, ['llm-pi-ai:gw']);
   assert.deepEqual(filtered.map(p => p.route), ['llm-pi-ai:gw']);
+});
+
+test('overridePlan skips named routes and refuses mixed hosts inside one protocol', () => {
+  const named = [{
+    id: 'llm-pi-ai',
+    config: { providers: { ds: { api: 'openai-completions', baseURL: 'http://127.0.0.1:8788/r/deepseek/v1' } } },
+    override: {},
+  }];
+  assert.match(overridePlan(named, PORT)[0].skip, /guarded/);
+
+  const mixed = [{
+    id: 'llm-pi-ai',
+    config: { providers: {
+      a: { api: 'openai-completions', baseURL: 'https://a.example/v1' },
+      b: { api: 'openai-completions', baseURL: 'https://b.example/v1' },
+    } },
+    override: {},
+  }];
+  const plan = overridePlan(mixed, PORT);
+  assert.equal(plan.length, 2);
+  for (const p of plan) assert.match(p.skip, /different hosts/);
+  assert.equal(plan.filter(p => !p.skip).length, 0, 'no provider may be routed through a shared upstream');
+});
+
+test('applyOverrides keeps the original previous across a guard port change', async () => {
+  const rows = { 'llm-deepseek': { config: { baseURL: 'https://api.deepseek.com' }, override: { baseURL: 'https://api.deepseek.com' } } };
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-port.json`);
+  await applyOverrides({ editor, configs: configsOf(editor), port: 8787, stateFile });
+  assert.equal(rows['llm-deepseek'].config.baseURL, 'http://127.0.0.1:8787');
+  await applyOverrides({ editor, configs: configsOf(editor), port: 9000, stateFile });
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['llm-deepseek'].previous, 'https://api.deepseek.com');
+  await removeOverrides({ editor, stateFile });
+  assert.equal(rows['llm-deepseek'].config.baseURL, 'https://api.deepseek.com');
+  fs.rmSync(stateFile, { force: true });
 });
 
 test('applyOverrides preserves unrelated fields, saves state, and is idempotent', async () => {
@@ -304,6 +353,9 @@ test('applyOverrides preserves unrelated fields, saves state, and is idempotent'
 test('removeOverrides restores own previous values and drops unowned keys', async () => {
   const rows = overrideRows();
   rows['llm-deepseek'] = { config: { baseURL: 'https://catalog.example' }, inherited: { baseURL: 'https://catalog.example' }, override: {} };
+  // Same anthropic origin as llm-deepseek: different hosts would be refused by overridePlan.
+  rows['llm-pi-ai'].config.providers.anth.baseURL = 'https://catalog.example/anthropic';
+  rows['llm-pi-ai'].override.providers.anth.baseURL = 'https://catalog.example/anthropic';
   const editor = mockEditor(rows);
   const stateFile = path.join(tmpDir, `${runId}-ov-state2.json`);
   await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });

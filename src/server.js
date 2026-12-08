@@ -245,9 +245,9 @@ export async function startServer(cfg, opts = {}) {
       return json(res, 400, { error: { message: 'blocked secret type detected' } });
     }
     // audit mode must not touch the traffic: forward the client bytes instead of a JSON re-serialization.
-    // Without detections the masked body is deep-equal to the parsed one, so the client bytes are equally faithful
-    // and skip a full re-serialization of a body that can be tens of megabytes.
-    const forwardBody = cfg.mode === 'mask' && det.length ? JSON.stringify(masked) : bodyBuf;
+    // mask mode always forwards the parsed-and-masked body: raw client bytes may carry duplicate JSON keys that
+    // JSON.parse collapses, so the detector would never see (and never mask) the shadowed value (security review).
+    const forwardBody = cfg.mode === 'mask' ? JSON.stringify(masked) : bodyBuf;
     const reqLog = { dir: 'req', route: protocol, ...upstreamTag, mode: cfg.mode, detections: det.length, types: [...new Set(det.map(d => d.type))] };
     const markers = markerSummaries(det);
     if (markers.length) reqLog.markers = markers;
