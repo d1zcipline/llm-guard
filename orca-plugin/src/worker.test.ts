@@ -18,6 +18,45 @@ function workspaceList(id = 'w1') {
   }
 }
 
+
+
+async function fakeGuard(options: { tokenMode?: number; body?: string; mode?: 'mask' | 'audit' } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'llm-guard-orca-fake-guard-'))
+  const token = randomBytes(32).toString('hex')
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'llm-guard' }))
+  writeFileSync(join(dir, 'scripts', 'orca-install.mjs'), '')
+  const server = createServer((req, res) => {
+    const challenge = String(req.headers['x-guard-challenge'] ?? '')
+    const proof = challenge ? createHmac('sha256', token).update(challenge).digest('hex') : null
+    res.setHeader('content-type', 'application/json')
+    res.end(
+      options.body ??
+        JSON.stringify({
+          ok: true,
+          guard: 'llm-guard',
+          mode: options.mode ?? 'mask',
+          version: '2.7.0',
+          authProof: proof,
+        }),
+    )
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ port }))
+  writeFileSync(join(dir, '.guard-token'), token + '\n', { mode: options.tokenMode ?? 0o600 })
+  return {
+    dir,
+    port,
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}
+
 test('agent env points only at loopback guard routes', () => {
   assert.deepEqual(AGENT_ENV.claude(8787), { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' })
   assert.deepEqual(AGENT_ENV.codex(8787), { OPENAI_BASE_URL: 'http://127.0.0.1:8787/v1' })
@@ -345,6 +384,62 @@ test('adopts an existing CLI-managed route instead of showing protection off', a
 })
 
 
+
+
+
+test('a world-readable token file is not trusted', async () => {
+  const fake = await fakeGuard({ tokenMode: 0o644 })
+  const host = mockHost({
+    settings: { enabled: true, guardDir: fake.dir },
+    results: { 'workspace.list': workspaceList() },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  try {
+    const decision = await worker.hooks.fire('agent.launch.before', {
+      agent: 'claude',
+      workspaceId: 'w1',
+      workspaceKind: 'worktree',
+      command: 'claude',
+      env: {},
+    })
+    assert.equal(decision.kind, 'deny')
+    const bars = host.callsOf('statusBar.update') as { text?: string }[]
+    assert.equal(bars.at(-1)?.text, 'guard: ?')
+  } finally {
+    await worker.deactivate()
+    await fake.close()
+  }
+})
+
+test('an oversized health body is treated as down', async () => {
+  const fake = await fakeGuard({ body: 'x'.repeat(20 * 1024) })
+  const host = mockHost({
+    settings: { enabled: true, guardDir: fake.dir },
+    results: { 'workspace.list': workspaceList() },
+  })
+  const worker = await mountWorker(main, {
+    host,
+    hooks: [{ event: 'agent.launch.before', onError: 'deny' }],
+  })
+  try {
+    const decision = await worker.hooks.fire('agent.launch.before', {
+      agent: 'codex',
+      workspaceId: 'w1',
+      workspaceKind: 'worktree',
+      command: 'codex',
+      env: {},
+    })
+    assert.equal(decision.kind, 'deny')
+    const bars = host.callsOf('statusBar.update') as { text?: string }[]
+    assert.equal(bars.at(-1)?.text, 'guard: down')
+  } finally {
+    await worker.deactivate()
+    await fake.close()
+  }
+})
 
 test('finds the guard checkout for a dev folder and for an installed copy', () => {
   const root = mkdtempSync(join(tmpdir(), 'llm-guard-orca-dir-'))

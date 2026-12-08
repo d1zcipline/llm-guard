@@ -268,6 +268,12 @@ function readToken(dir: string | null): string | null {
       : null
   if (!file) return null
   try {
+    const stat = statSync(file)
+    if (!stat.isFile()) return null
+    if (process.platform !== 'win32') {
+      if ((stat.mode & 0o077) !== 0) return null
+      if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return null
+    }
     const token = readFileSync(file, 'utf8').trim()
     return /^[0-9a-f]{64}$/.test(token) ? token : null
   } catch {
@@ -283,6 +289,34 @@ function proofMatches(expected: string, presented: unknown): boolean {
   return a.length === b.length && timingSafeEqual(a, b)
 }
 
+async function readCapped(response: Response, limit = 16 * 1024): Promise<string | null> {
+  const reader = response.body?.getReader()
+  if (!reader) {
+    const text = await response.text()
+    return text.length > limit ? null : text
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value) continue
+    total += value.byteLength
+    if (total > limit) {
+      await reader.cancel().catch(() => undefined)
+      return null
+    }
+    chunks.push(value)
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(merged)
+}
+
 async function probe(dir: string | null, port: number): Promise<Health> {
   const token = readToken(dir)
   const challenge = randomBytes(16).toString('hex')
@@ -294,7 +328,9 @@ async function probe(dir: string | null, port: number): Promise<Health> {
       signal: AbortSignal.timeout(900),
       redirect: 'error',
     })
-    body = (await response.json()) as Record<string, unknown>
+    const text = await readCapped(response)
+    if (text === null) return { state: 'down', mode: null, version: null, configHash: null }
+    body = JSON.parse(text) as Record<string, unknown>
   } catch {
     return { state: 'down', mode: null, version: null, configHash: null }
   }

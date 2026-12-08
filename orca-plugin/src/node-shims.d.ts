@@ -1,6 +1,6 @@
 // Orca's plugin typings do not carry @types/node (the plugin has no dependencies). These are the
 // few Node builtins the guard adapter uses, declared narrowly so `npx tsc -p .` stays useful.
-declare const process: { execPath: string; env: Record<string, string | undefined> }
+declare const process: { execPath: string; env: Record<string, string | undefined>; platform: string; getuid?: () => number }
 
 declare module 'node:child_process' {
   export type SpawnSyncResult = {
@@ -35,7 +35,7 @@ declare module 'node:fs' {
   export function mkdirSync(path: string, options?: { recursive?: boolean }): void
   export function mkdtempSync(prefix: string): string
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
-  export function statSync(path: string): { size: number }
+  export function statSync(path: string): { size: number; mode: number; uid: number; isFile(): boolean }
   export function openSync(path: string, flags: string): number
   export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number
   export function closeSync(fd: number): void
