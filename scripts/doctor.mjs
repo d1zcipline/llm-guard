@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, guardTokenPath, readGuardToken, configHashOf } from '../src/config.js';
 import { probeGuardWithRetry } from '../src/probe.js';
 import { doctorFindings } from '../src/doctor.js';
-import { ORCA_LABEL } from '../src/orca.js';
+import { ORCA_LABEL, profileBaseURL } from '../src/orca.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -18,7 +18,7 @@ const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi
 const opts = {
   config: path.join(repoRoot, 'config.json'),
   models: path.join(agentDir, 'models.json'),
-  profiles: path.join(os.homedir(), '.dsh', 'profiles'),
+  profiles: path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles'),
   token: guardTokenPath,
   port: null,
   json: false,
@@ -126,7 +126,19 @@ let cfg = null;
 let configError = null;
 try { cfg = loadConfig(opts.config); } catch (error) { configError = error?.message ?? String(error); }
 
-const port = opts.port ?? cfg?.port ?? 8787;
+function managedAcpPort(profiles) {
+  try {
+    const text = fs.readFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), 'utf8');
+    const base = profileBaseURL(text);
+    if (!base) return null;
+    const url = new URL(base);
+    if (!/^(127\.0\.0\.1|localhost|\[::1\])$/.test(url.hostname)) return null;
+    const p = Number(url.port);
+    return Number.isInteger(p) && p > 0 && p <= 65535 ? p : null;
+  } catch { return null; }
+}
+
+const port = opts.port ?? (opts.dsh ? managedAcpPort(opts.profiles) : null) ?? cfg?.port ?? 8787;
 const token = readGuardToken(opts.token);
 const health = token ? await probeGuardWithRetry(port, token) : null;
 const findings = [];

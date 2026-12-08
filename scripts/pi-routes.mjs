@@ -7,10 +7,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
 const defaults = {
   config: path.resolve(here, '..', 'config.json'),
-  models: path.join(os.homedir(), '.pi', 'agent', 'models.json'),
-  state: path.join(os.homedir(), '.pi', 'agent', 'models.guard-state.json'),
+  models: path.join(agentDir, 'models.json'),
+  state: path.join(agentDir, 'models.guard-state.json'),
 };
 
 function usage() {

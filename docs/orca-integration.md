@@ -66,8 +66,8 @@ launchd (KeepAlive) ── держит llm-guard запущенным
 
 ## Фаза 1. Автозапуск и маршрут (1 день) — выполнено
 
-- [x] `scripts/orca-install.mjs` с подкомандами `install|uninstall|status`:
-  - [x] `--dry-run`, `--port`, `--dsh-home`, `--profile`, `--plist`, `--json`; откат — подкоманда `uninstall`.
+- [x] `scripts/orca-install.mjs` с подкомандами `install|uninstall|status|repair`:
+  - [x] `--config`, `--dry-run`, `--port`, `--dsh-home`, `--profile`, `--plist`, `--json`; откат — подкоманда `uninstall`.
   - [x] Проверяет `config.json` и наличие `~/.dsh/profiles/acp`.
   - [x] Пишет `~/Library/LaunchAgents/dev.llm-guard.proxy.plist` (`RunAtLoad`, `KeepAlive{SuccessfulExit:false}`, `ThrottleInterval 5`, `WorkingDirectory` — каталог пакета, лог `~/Library/Logs/llm-guard.log` 0600); `--port` попадает в `ProgramArguments`, иначе сервер слушал бы `config.port`, а профиль указывал на другой порт.
   - [x] Проверяет `config.json`/порт до bootstrap (занятый порт или `port: 0` — отказ, чтобы `KeepAlive` не зациклился на `EADDRINUSE`), `launchctl bootstrap gui/$UID`; `kickstart` только при bootstrap/reload.
@@ -75,14 +75,14 @@ launchd (KeepAlive) ── держит llm-guard запущенным
   - [x] Вставляет managed-блок `# llm-guard: orca start/end` с `llm-deepseek.baseURL` и статическим `models` в `acp`-патч: заменяет `[]`, сохраняет чужие строки, отказывается при уже существующей строке `llm-deepseek`.
   - [x] `uninstall` удаляет только managed-блок; если строк не осталось — возвращает `[]`; вручную запущенный guard не убивается.
   - [x] `waitForHealth` перечитывает токен на каждой попытке (первый старт создаёт `.guard-token`); quoted `- id: "llm-deepseek"` и `baseURL: ... # comment` распознаются.
-- [x] Makefile: `orca-install`, `orca-on`, `orca-off`, `orca-status`.
+- [x] Makefile: `orca-install`, `orca-on`, `orca-off`, `orca-status`, `orca-plugin-check`, `orca-plugin-dev`.
 
 Приёмка (выполнено): `make orca-install` → `make orca-status` → `make orca-off` (патч снова `[]`) → `make orca-install`.
 
 ## Фаза 2. Диагностика (1 день) — выполнено
 
-- [x] `scripts/doctor.mjs`: `dshRoutes()` сканирует `~/.dsh/profiles/*/cordis.patch.yml`, показывает `dsh:acp guarded` и `dsh:acp direct` с фактическим baseURL.
-- [x] Launchd: если `dsh:acp` guarded, проверяется plist и `launchctl print`; иначе `warn orca-autostart-missing`. `--no-dsh` отключает скан.
+- [x] `scripts/doctor.mjs`: `dshRoutes()` сканирует `$DSH_HOME/profiles/*/cordis.patch.yml` (по умолчанию `~/.dsh`), показывает `dsh:acp guarded` и `dsh:acp direct` (для guarded baseURL — сконструированный `http://127.0.0.1:<port>`, для direct — фактический URL).
+- [x] Launchd: если `dsh:acp` guarded, проверяются plist и `launchctl print`; `warn orca-autostart-missing` — только когда маршрут guarded, а plist отсутствует/не загружен (при не-guarded маршруте этой находки нет). `--no-dsh` отключает скан.
 - [ ] Отдельная info-находка про DeepSeek Account не добавлялась: выбранную в Orca модель из патча/launchd не определить, предупреждение живёт в документации.
 - [x] Doctor read-only, значения секретов и токен не печатает.
 
@@ -102,16 +102,16 @@ launchd (KeepAlive) ── держит llm-guard запущенным
 - [x] Юнит: managed-блок (замена `[]`, append, конфликт, идемпотентность, remove с `[]`) — `test/orca.test.js`.
 - [x] Юнит: plist (XML-экранирование путей, абсолютный node, `KeepAlive`) — `test/orca.test.js`.
 - [x] Тест: `doctor` видит `dsh:acp guarded`; прямой baseURL — `direct` + `unprotected` — `test/doctor.test.js`.
-- [x] `launchctl` в тестах не вызывается.
+- [x] Тесты не вызывают `launchctl` напрямую; `doctor`-тест на macOS может дернуть `launchctl print`, если у разработчика установлен реальный plist (на чистой машине — нет).
 - [ ] Автотеста на install/uninstall нет: откат проверен вручную (`install` → `uninstall` → `install`); чистые `setProfilePatch`/`removeProfilePatch` покрыты.
-- [x] `make test` — 394/394 pass (2026-12-08, после UX-ветки).
+- [x] `make test` — 395/395 pass (2026-12-08, после UX-ветки).
 
 ## Изменяемые файлы
 
 Новые:
 
 - `src/orca.js` — managed-патч `acp`, `profileRoute`, plist.
-- `scripts/orca-install.mjs` — `install|uninstall|status`.
+- `scripts/orca-install.mjs` — `install|uninstall|status|repair`.
 - `test/orca.test.js`
 - `docs/orca-integration.md` (этот план)
 
@@ -128,7 +128,7 @@ launchd (KeepAlive) ── держит llm-guard запущенным
 ```sh
 make test
 make doctor          # нет severity=error
-make orca-status     # plist loaded, acp patch guarded, guard verified
+make orca-status     # plist loaded/STALE, acp patch guarded, guard verified (порт — из plist/профиля)
 make canary          # без ключей, оба протокола
 ```
 
@@ -147,7 +147,7 @@ make canary          # без ключей, оба протокола
 - **Effort-опции Orca берёт из live-каталога модели.** У модели, которая ещё ни разу не была выбрана/дефолтной, `efforts` пуст, и пикер не показывает Off/Low/High/Max. После одной сессии с моделью варианты сохраняются в каталоге Orca; это проверено для V4.1 Flash / V4 Pro / V4 Flash.
 - **Чужая строка `llm-deepseek` в патче.** Installer отказывается, чтобы не создавать дубль; нужно свести вручную.
 - **Правка патча не влияет на открытые сессии.** Нужен новый чат.
-- **Переезд репозитория/node ломает plist.** `orca-install` перезаписывает plist; `orca-status` проверяет путь.
+- **Переезд репозитория/node ломает plist.** `orca-install` перезаписывает plist; `orca-status` проверяет путь к `src/server.js` и покажет `STALE` при переезде, но смену node не видит.
 - **macOS-only.** Linux (systemd user unit) и Windows — отдельная задача.
 
 ## Вне scope

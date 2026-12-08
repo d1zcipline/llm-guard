@@ -140,6 +140,25 @@ test('a named route rejects the other protocol instead of crossing providers', a
   } finally { await stop(proxy, mock); }
 });
 
+test('named routes do not inherit the global tools passthrough', async () => {
+  let routeHits = 0, toolsHits = 0;
+  const route = await jsonMock((req, res) => { routeHits++; res.end('{}'); });
+  const tools = await jsonMock((req, res) => { toolsHits++; res.end('{}'); });
+  const cfg = baseConfig({
+    upstreams: { openai: { baseURL: route.base + '/v1' }, anthropic: { baseURL: route.base }, tools: { baseURL: tools.base } },
+    routes: { deepseek: { protocol: 'openai', baseURL: route.base } },
+  });
+  const proxy = await startServer(cfg, { tokenFile: tmpFile('token') });
+  try {
+    const resp = await fetch('http://' + HOST + ':' + proxy.port + '/r/deepseek/v1/tools/search', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    assert.equal(resp.status, 403);
+    assert.equal(routeHits, 0);
+    assert.equal(toolsHits, 0);
+  } finally { await stop(proxy, route, tools); }
+});
+
 test('named anthropic route keeps /v1/messages and its own upstream', async () => {
   const fallback = await jsonMock((req, res) => res.end(JSON.stringify({ content: [{ type: 'text', text: 'fallback' }] })));
   const route = await jsonMock((req, res) => {

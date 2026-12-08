@@ -15,6 +15,14 @@ DSH 0.2.3-alpha.2, текущая интеграция `docs/orca-integration.md
 | Self-healing патча, `hideAccountModels`, Linux/Windows | не сделано (фаза 6) |
 | Плагин загружен в живой Orca и проверен глазами | сделано 2026-12-08: `local.llm-guard` установлен (не dev), статус-бар `guard` verified, панель и audit; hook проверен `orca plugin dev hook` |
 
+## Границы v1
+
+Ниже — целевой UX-дизайн. В v1 фактически реализованы 4 настройки (`enabled`, `guardDir`,
+`coverAgents`, `strictAgentLaunch`), 4 команды (`check`, `enable`, `disable`, `repair`) и статус-бар
+без `guard: fix`. `port`/`autostart` в v1 не настраиваются (порт берётся из `config.json`, autostart
+всегда launchd), `restart`, `hideAccountModels`, fs.watch и авто-ремонт — план (фазы 5–6). Панель v1
+показывает DeepSeek API и терминальных агентов; строки Account и Pi — целевой макет.
+
 ## Зачем
 
 Механика уже работает: `make orca-install` поднимает launchd и переводит строку `llm-deepseek`
@@ -58,7 +66,7 @@ DSH 0.2.3-alpha.2, текущая интеграция `docs/orca-integration.md
 ```
 Orca
  ├─ плагин llm-guard (trusted-worker)
- │    ├─ settings: guardDir, port, enabled, autostart, coverage…
+ │    ├─ settings v1: enabled, guardDir, coverAgents, strictAgentLaunch (port/autostart — план)
  │    ├─ lifecycle: запуск/проверка/рестарт guard через scripts/orca-install.mjs
  │    ├─ route: managed-блок acp-профиля + model catalog
  │    ├─ hooks: agent.launch.before → env для терминальных агентов (fail-closed)
@@ -87,12 +95,12 @@ Orca
 
 | Состояние | Иконка/тон | Текст | Тултип |
 |---|---|---|---|
-| verified, mask, маршрут guarded | `check` / success | `guard` | `llm-guard: защищено · :8787 · N маскирований за 5 мин` |
+| verified, mask, маршрут guarded | `check` / success | `guard` | `llm-guard: защищено · :8787` (счётчик маскирований — план) |
 | verified, mode=audit | `warning` / warning | `guard: audit` | `только журнал, трафик НЕ маскируется` |
 | порт занят, личность не доказана | `warning` / warning | `guard: ?` | `порт занят процессом без валидного .guard-token` |
 | guard down при включённой защите | `error` / danger | `guard: down` | `запросы не уйдут: fail-closed. Открыть панель` |
 | защита выключена | `close` / neutral | `guard: off` | `запросы идут напрямую` |
-| маршрут пропал / plist STALE | `warning` / warning | `guard: fix` | `маршрут Orca не применён; нажмите, чтобы проверить` |
+| маршрут пропал / plist STALE | `warning` / warning | `guard: fix` | **план**: в v1 отдельного состояния нет, работает `guard: ?`/`guard: down` + findings панели |
 
 Клик — команда `llm-guard.check`: короткий отчёт (порт, режим, маршрут, покрытие, что сделать) +
 уведомление. Не чаще одного раза в 2 с.
@@ -105,11 +113,11 @@ Orca
 │                                                        │
 │ Покрытие                                               │
 │  Orca chat · DeepSeek API        ✓ защищено            │
-│  Orca chat · DeepSeek Account    — не покрыто          │
+│  Orca chat · DeepSeek Account    — не покрыто (скрыто) │
 │    Account использует свой endpoint; выберите API-     │
 │    модель или включите экспериментальное покрытие.     │
 │  Терминальные агенты             ✓ Claude, Codex        │
-│  Pi                              ✓ (pi-on)             │
+│  Pi                              ✓ (pi-on) — план v2   │
 │                                                        │
 │ Маршрут Orca (профиль acp)                             │
 │  llm-deepseek → http://127.0.0.1:8787                  │
@@ -121,7 +129,7 @@ Orca
 │  12:04  openai     0                                   200│
 │  [Обновить] [Показать audit.jsonl]                     │
 │                                                        │
-│ [Проверить] [Перезапустить] [Починить] [Выключить]     │
+│ [Проверить] [Переприменить] [Выключить]                │  # в v1 без «Перезапустить»
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -135,14 +143,14 @@ Orca
 |---|---|---|---|
 | `enabled` | boolean | `false` | мастер-тумблер: патч + автозапуск + хук |
 | `guardDir` | string | автопоиск | каталог пакета llm-guard |
-| `port` | integer | `8787` | порт guard; сверяется с `config.port` |
-| `autostart` | enum `launchd`/`reuse` | `launchd` | запускать с логином или переиспользовать ручной |
+| `port` | integer | `8787` | **не в v1**: порт берётся из `config.json`; поле — план фазы 6 |
+| `autostart` | enum `launchd`/`reuse` | `launchd` | **не в v1**: autostart всегда launchd; режим `reuse` — план фазы 6 |
 | `coverAgents` | boolean | `true` | env-инъекция терминальным агентам |
 | `strictAgentLaunch` | boolean | `true` | guard недоступен → отклонить запуск агента |
 | `hideAccountModels` | boolean | `false` | (фаза 5) спрятать незащищённые account-модели |
 
 `mode` (mask/audit) плагин показывает, но не меняет в v1: это `config.json` guard и требует
-рестарта. Кнопка «Перезапустить» предупреждает, что vault очистится.
+рестарта. Кнопка «Перезапустить» — план фазы 6 (в v1 нет); при рестарте vault очищается.
 
 ### Команды в палитре
 
@@ -150,7 +158,7 @@ Orca
 - `llm-guard.enable` / `llm-guard.disable` — включить/выключить (disable — с подтверждением в
   панели, не в команде);
 - `llm-guard.repair` — переприменить managed-патч и autostart;
-- `llm-guard.restart` — перезапустить guard (с предупреждением о vault).
+- `llm-guard.restart` — перезапустить guard (с предупреждением о vault); **не реализовано в v1**.
 
 ## Пользовательские сценарии
 
@@ -161,7 +169,7 @@ Orca
    `config.json`, порт и наличие `.guard-token`.
 3. «Включить защиту»: `orca-install install --json` → verified health → managed-патч → status bar
    зелёный → уведомление «Защита включена. Откройте новый чат» (открытые сессии патч не читают).
-4. Панель показывает покрытие и предупреждение про DeepSeek Account.
+4. README/доке явно говорит про DeepSeek Account; панель v1 эту строку скрывает.
 
 Терминала нет. Если чего-то не хватает — ровно одна проблема и одна кнопка, а не список советов.
 
@@ -175,10 +183,10 @@ Orca
 
 ### Orca обновился и стёр `acp`-патч
 
-Воркер следит за `~/.dsh/profiles/acp/cordis.patch.yml` (fs.watch + проверка при старте). Пропал
-managed-блок при `enabled=true` → жёлтый `guard: fix`, уведомление, «Починить». Автоповтор — только
-если пользователь включил «Чинить автоматически» (по умолчанию выключено, чтобы не перетирать чужие
-правки).
+**План фазы 6.** Воркер будет следить за `~/.dsh/profiles/acp/cordis.patch.yml` (fs.watch +
+проверка при старте). Пропал managed-блок при `enabled=true` → жёлтый `guard: fix`, уведомление,
+«Починить». Автоповтор — только при отдельной настройке «Чинить автоматически» (в v1 её нет).
+Сейчас есть ручная кнопка «Переприменить» и findings `route-direct`.
 
 ### Отключение
 
@@ -204,8 +212,9 @@ managed-блок при `enabled=true` → жёлтый `guard: fix`, уведо
   `findings` с машинными кодами;
 - `install|uninstall|status` используются как есть; добавляем `repair` (= `install` идемпотентно) и
   `--no-doctor` не нужно;
-- все ошибки — с кодом (`patch-conflict`, `port-busy`, `health-unverified`, `config-invalid`,
-  `plist-stale`), чтобы плагин показывал рецепт, а не парсил текст.
+- (план) все ошибки — с кодом (`patch-conflict`, `port-busy`, `health-unverified`, `config-invalid`,
+  `plist-stale`), чтобы плагин показывал рецепт, а не парсил текст. В v1 CLI отдаёт текст, плагин
+  оборачивает его в `cli-failed`; машинные `findings` есть только у `status --json`.
 
 Никаких секретов в JSON. Токен читается только для challenge-response и не печатается.
 
@@ -214,11 +223,11 @@ managed-блок при `enabled=true` → жёлтый `guard: fix`, уведо
 Оставляем текущий механизм (`src/orca.js`): маркеры `# llm-guard: orca start/end`, отказ при чужой
 строке `llm-deepseek`. Улучшения:
 
-- **имена моделей** в `models` получают суффикс `· guard` (id не меняется), чтобы в пикере было
-  видно, какая модель защищена;
+- (план) **имена моделей** в `models` получают суффикс `· guard` (id не меняется), чтобы в пикере было
+  видно, какая модель защищена; в v1 имена без суффикса;
 - каталог обновляется тем же `orca-install`, поэтому не расходится с версией guard;
-- `status` сравнивает `configHash`/версию guard с тем, что записано в block, и показывает
-  «каталог устарел»;
+- (план) `status` сравнивает `configHash`/версию guard с тем, что записано в block, и показывает
+  «каталог устарел»; в v1 такой проверки нет;
 - при смене порта плагин делает `install` заново и предупреждает, что нужен новый чат.
 
 ### 3. Lifecycle: launchd остаётся в v1
@@ -298,7 +307,7 @@ account-чат отвечает, audit содержит egress, `ACCOUNT_SIGN_IN
 | Фаза | Что | Дни | Приёмка |
 |---|---|---|---|
 | 0 | Спайк: hook `agent.launch.before` для claude/codex; Account-гипотеза; чтение `.guard-token` воркером | 1 | hook и proof покрыты unit-тестами; account-спайк ещё не проведён |
-| 1 | `orca-install status --json` v2: coverage/audit/findings/коды ошибок; `repair`; тесты | 1–2 | сделано: `make test` — 394/394 |
+| 1 | `orca-install status --json` v2: coverage/audit/findings/коды ошибок; `repair`; тесты | 1–2 | сделано: `make test` — 395/395 |
 | 2 | Каркас плагина: manifest, воркер, settings, статус-бар, notifications, enable/disable через installer | 2–3 | сделано: `validate`/`check`/`test`; живой тумблер — после approve |
 | 3 | Панель: покрытие, маршрут, аудит, действия, onboarding; иконка-щит; `hideAccountModels` | 2–3 | панель и 4 сценария `check` готовы; `hideAccountModels` — нет |
 | 4 | Хук терминальных агентов: claude/codex, local-only, fail-closed, тесты `mountWorker` | 2 | тесты: env, deny, WSL-pass, неизвестный агент; живой egress ещё нет |
@@ -394,7 +403,7 @@ orca plugin shot <key> --panel llm-guard   # глазами проверить �
    восстановленным токеном.
 3. Остановить guard при включённом плагине → статус-бар красный, запуск Claude/Codex отклонён с
    причиной; чат Orca падает fail-closed.
-4. `make orca-off` руками стереть managed-блок → панель `guard: fix` → «Починить» возвращает блок.
+4. `make orca-off` руками стереть managed-блок → панель показывает finding `route-direct` → «Переприменить» возвращает блок (`guard: fix` — план фазы 6).
 5. (Если фаза 5 удалась) account-чат: egress в audit, ответ получен, `ACCOUNT_SIGN_IN_REQUIRED` нет.
 
 ## Открытые вопросы

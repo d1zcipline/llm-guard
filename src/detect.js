@@ -281,7 +281,7 @@ function rawSpans(detectText, cfg, includePem = true) {
       // A '/'-heavy token is usually a URL or path fragment; a real base64 body also carries a '+' or '='.
       // Requiring that sigil keeps entropy detection usable (audit G4) without masking documentation links.
       const pathLike = tok.includes('/') && !/[+=]/.test(tok);
-      const mixed = (hasL && hasU && hasD) || (hasB && hasD && (hasL || hasU) && tok.length >= 32 && !pathLike);
+      const mixed = !pathLike && ((hasL && hasU && hasD) || (hasB && hasD && (hasL || hasU) && tok.length >= 32));
       if (!mixed || shannon(tok) < 3.5) continue;
       detected.push({ start, end: m.indices[0][1], type: 'ENTROPY', priority: 3 });
       if (detected.length > MAX_SPANS) throw new SpanLimitError('entropy');

@@ -13,7 +13,8 @@ window.__ModuleLoader__.load({
       step2: '2. Config: copy config.example.json to config.json in the package (or set the path below). Keep the default upstreams or set your gateway.',
       step3: '3. Routes: Settings → Models → provider → Edit → Customized settings → Base URL: Anthropic protocol → http://127.0.0.1:8787, OpenAI-compatible (api openai-completions) → http://127.0.0.1:8787/v1. OAuth routes are not proxied.',
       step4: '4. Verify: make health (liveness), make doctor (full diagnosis), make canary (proves masking without API keys).',
-      copyHint: 'Copy a Base URL and paste it into the provider route (the port is config.json port, 8787 by default):',
+      copyHint: 'Copy a Base URL and paste it into the provider route (enter the port from config.json; 8787 by default):',
+      portLabel: 'Port',
       copyAnthropic: 'Copy Anthropic URL',
       copyOpenai: 'Copy OpenAI-compatible URL',
       copied: 'Copied.',
@@ -41,7 +42,8 @@ window.__ModuleLoader__.load({
       step2: '2. Конфиг: скопируйте config.example.json в config.json в каталоге пакета (или задайте путь ниже). Оставьте дефолтные upstreams или укажите свой шлюз.',
       step3: '3. Маршруты: Настройки → Модели → провайдер → Изменить → Индивидуальные настройки → Базовый URL: протокол Anthropic → http://127.0.0.1:8787, OpenAI-совместимый (api openai-completions) → http://127.0.0.1:8787/v1. OAuth-маршруты через прокси не идут.',
       step4: '4. Проверка: make health («жив»), make doctor (полный диагноз), make canary (доказывает маскирование без ключей).',
-      copyHint: 'Скопируйте Base URL и вставьте в маршрут провайдера (порт — из config.json, по умолчанию 8787):',
+      copyHint: 'Скопируйте Base URL и вставьте в маршрут провайдера (укажите порт из config.json; по умолчанию 8787):',
+      portLabel: 'Порт',
       copyAnthropic: 'Копировать Anthropic URL',
       copyOpenai: 'Копировать OpenAI URL',
       copied: 'Скопировано.',
@@ -70,6 +72,7 @@ window.__ModuleLoader__.load({
 .lg-cap { color: var(--dsw-alias-label-caption); font-size: 12px; }
 .lg-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .lg-input { flex: 1; min-width: 200px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; color: var(--dsw-alias-label-primary); padding: 6px 10px; font-size: 13px; }
+.lg-port { flex: 0 0 90px; min-width: 70px; }
 .lg-btn { background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
 .lg-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .lg-btn:disabled { opacity: 0.5; cursor: default; }
@@ -85,6 +88,8 @@ window.__ModuleLoader__.load({
       const [note, setNote] = useState(null);
       const [copyNote, setCopyNote] = useState(null);
       const [busy, setBusy] = useState(false);
+      const [guardPort, setGuardPort] = useState('8787');
+      const guardUrl = 'http://127.0.0.1:' + (guardPort.trim() || '8787');
       useEffect(() => { setDraft(current); }, [current]);
       const copy = async url => {
         try {
@@ -114,8 +119,9 @@ window.__ModuleLoader__.load({
             h('li', null, t('step1')), h('li', null, t('step2')), h('li', null, t('step3')), h('li', null, t('step4'))),
           h('div', { className: 'lg-row' },
             h('span', { className: 'lg-cap' }, t('copyHint')),
-            h('button', { className: 'lg-btn lg-btn-ghost', title: 'http://127.0.0.1:8787', onClick: () => copy('http://127.0.0.1:8787') }, t('copyAnthropic')),
-            h('button', { className: 'lg-btn lg-btn-ghost', title: 'http://127.0.0.1:8787/v1', onClick: () => copy('http://127.0.0.1:8787/v1') }, t('copyOpenai')),
+            h('input', { className: 'lg-input lg-port', value: guardPort, inputMode: 'numeric', 'aria-label': t('portLabel'), onChange: e => setGuardPort(e.target.value) }),
+            h('button', { className: 'lg-btn lg-btn-ghost', title: guardUrl, onClick: () => copy(guardUrl) }, t('copyAnthropic')),
+            h('button', { className: 'lg-btn lg-btn-ghost', title: guardUrl + '/v1', onClick: () => copy(guardUrl + '/v1') }, t('copyOpenai')),
             copyNote ? h('span', { className: 'lg-cap', role: 'status' }, copyNote) : null)),
         h('div', { className: 'lg-card' },
           h('div', { className: 'lg-h' }, t('warnTitle')),

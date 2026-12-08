@@ -11,11 +11,18 @@
 - `src/orca.js`: managed-блок `acp`-патча (upsert/remove/`profileRoute`), генерация plist; `scripts/orca-install.mjs`; `test/orca.test.js`.
 
 - **Orca UX-плагин** (`orca-plugin/`): `trusted-worker` со статус-баром (`verified`/`audit`/`?`/`down`/`off`), панелью покрытия (DeepSeek API, терминальные агенты), тумблером `Защищать Orca` и хуком `agent.launch.before` для Claude Code/Codex. Тумблер вызывает `scripts/orca-install.mjs install|uninstall`; хук добавляет loopback base URL только подтверждённому локальному workspace, при неподтверждённом guard или audit-режиме отклоняет запуск (`onError: "deny"`), WSL/SSH/VM пропускает, неизвестный workspace в strict-режиме — deny. Account в этой интеграции не используется и в панели не показывается (маршрут Account остаётся вне guard). Установка: `make orca-plugin-dev` / `orca plugin install ./orca-plugin`; проверка: `make orca-plugin-check` (validate + test + check).
-- `orca-install status --json` v2: `state`, `coverage`, `autostart`, `audit.recent` (только типы/счётчики) и машинные `findings`; подкоманда `repair` = идемпотентный `install`. `orca.test.js` +7 (394/394).
+- `orca-install status --json` v2: `state`, `coverage`, `autostart`, `audit.recent` (только типы/счётчики) и машинные `findings`; подкоманда `repair` = идемпотентный `install`. `orca.test.js` +7 (395/395).
 ### Security
 - **Orca-плагин**: strict-хук больше не пропускает запуск при неизвестном workspace (`null`, ошибка или усечённый `workspace.list`) — это был fail-open обход; `audit`-режим guard больше не считается защитой (жёлтый статус, deny в strict, env не подставляется); `guardDir` валидируется как checkout llm-guard (`package.json` + установщик), дочернему `orca-install` передаётся минимальный env без ключей провайдеров; токен читается через `LLM_GUARD_TOKEN_FILE`; health-кэш привязан к `(dir, port)`; `AGENT_ENV` не читает унаследованные свойства; health-ответ ограничен 16 KiB, а token-файл принимается только с правами 0600 и владельцем-пользователем. 22/22 plugin-тестов.
 
 ### Fixed
+- **Makefile**: цели `doctor/setup/pi-*/orca-*` пробрасывают `ARGS` (напр. `make pi-install ARGS=--package`), `make start-port` пишет отдельный `audit-<port>.jsonl`; устаревшие `make pi-install --package`/`make setup --port` больше не документируются.
+- **Orca diagnostics**: `doctor` учитывает `DSH_HOME` и managed-порт `acp` (а `orca-status` — `--port` из plist), поэтому установка с нестандартным портом проверяется без флагов.
+- **Named routes**: `/r/<name>/v1/tools/*` теперь 403, а не уходит в глобальный `upstreams.tools` с клиентским auth.
+- **Entropy**: токен с `/` без `+`/`=` больше не детектится как `ENTROPY` (mixed-case+digit ветка больше не обходит `pathLike`).
+- **Pi extension**: при failed proof дочерний guard убивается, `owner.json` удаляется; `PI_CODING_AGENT_DIR` учитывается `pi-routes`.
+- **DSH-страница**: поле порта для кнопок Copy Base URL (раньше всегда копировался 8787).
+- **Документация**: синхронизированы AGENTS/README/INSTALL/docs с фактическими командами и поведением (audit-метаданные, коды 502/503/400, named-route tools, Orca `--port`/STALE, test-map, ADR-зависимости).
 - **mask: дубликат JSON-ключа больше не проносит секрет** (`src/server.js`). Fast-path «без детекций форвардим исходные байты» отменён: `JSON.parse` схлопывает дубликаты, детектор видит только последний, а raw-body с теневым секретом уходил upstream. mask-режим снова форвардит `JSON.stringify(masked)`; audit-режим по-прежнему отдаёт байты клиента.
 - **`apply-overrides`**: именованный маршрут `http://127.0.0.1:<port>/r/<name>[/v1]` (на любом порту) считается guarded (`routeSummary`) и не перезаписывается; провайдеры одного протокола с разными хостами не сводятся в один upstream (skip с рецептом `routes.<name>`); повторный apply после смены порта не затирает сохранённый `previous`, поэтому `remove-overrides` возвращает провайдера, а не мёртвый guard-URL.
 - **Orca installer**: `--port` попадает в `ProgramArguments` launchd-джобы (раньше профиль указывал на один порт, а сервер слушал `config.port`); профиль пишется только после verified health и только если `launchctl`-джоба действительно поднялась; порт проверяется до bootstrap (иначе `KeepAlive` уходил в вечный `EADDRINUSE`); `waitForHealth` перечитывает токен на каждой попытке; `orca-status` сверяет `src/server.js` в plist и показывает `STALE`; quoted `- id: "llm-deepseek"` и `baseURL: ... # comment` распознаются.
@@ -24,7 +31,7 @@
 - `scripts/doctor.mjs`: порт `61340` больше не считается совпавшим с `613400`.
 - `make doctor`: локальный маршрут `http://127.0.0.1:<port>/r/<name>` считается guarded на любом порту, а не только на `config.port`. Второй экземпляр для Pi (8788) больше не помечается `direct` и не порождает ложную находку `unprotected`.
 - `test/doctor.test.js`: кейс «конфиг отсутствует» больше не зависит от живого guard на порту по умолчанию (явный свободный `--port`).
-- Тесты Pi-extension больше не читают и не создают боевой `<repo>/.guard-token` и `<repo>/config.json`: токен изолируется `LLM_GUARD_TOKEN_FILE`, `/guard setup` получает временный `guardConfig`. Чистый checkout: `make test` — 387/387 без локальных артефактов.
+- Тесты Pi-extension больше не читают и не создают боевой `<repo>/.guard-token` и `<repo>/config.json`: токен изолируется `LLM_GUARD_TOKEN_FILE`, `/guard setup` получает временный `guardConfig`. Чистый checkout: `make test` — 395/395 без локальных артефактов.
 
 ### Performance
 - `SseRewriter.feed`: один курсор по буферу вместо пере-слайса на каждую строку — 17.6 → 15.8 мс на 1 MB SSE (−10 %), рост остаётся линейным.
@@ -36,7 +43,7 @@
 - Удалён отработавший `docs/plan-ux.md` (этапы 1–8 закрыты в 2.6.0–2.7.0); `docs/testing.md` дополнен 12 файлами тестов, которых не было в карте.
 
 ### Tests
-- 387 (было 370 в этой ветке): Orca managed-патч/plist/`profileRoute`/static-каталог в `orca.test.js` (+9), `dsh:acp` guarded/direct и port-prefix в `doctor.test.js` (+3), named/mixed-host/previous в `plugin-ops.test.js` (+3), `--config`/audit-mode в Pi-extension (+2), duplicate-key regression в `integration.test.js` (заменяет byte-forwarding).
+- 395 (было 370 в этой ветке): Orca managed-патч/plist/`profileRoute`/static-каталог в `orca.test.js` (+9), `dsh:acp` guarded/direct и port-prefix в `doctor.test.js` (+3), named/mixed-host/previous в `plugin-ops.test.js` (+3), `--config`/audit-mode в Pi-extension (+2), duplicate-key regression в `integration.test.js` (заменяет byte-forwarding), named-route tools 403 в `routes.test.js` (+1), Orca UX/status v2 в `orca.test.js` (+7).
 ## [2.7.0] — 2026-12-04
 Pi-extension приведён к документированному контракту расширений Pi (`docs/extensions.md`, `docs/packages.md`). Приёмка — `make test`: **368/368 pass, 0 fail, 0 skip**.
 

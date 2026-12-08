@@ -243,6 +243,9 @@ async function startIfNeeded(ctx) {
     const proof = await probe();
     if (!proof.verified) {
       log('guard on :' + port + ' failed the challenge-response proof');
+      // This is our own child on the port but it cannot prove the token: do not leave an unowned process behind.
+      try { process.kill(child.pid, 'SIGKILL'); } catch { /* already gone */ }
+      fs.rmSync(ownerFile, { force: true });
       notifyUI(ctx, 'llm-guard на :' + port + ' не прошёл проверку authProof; лог: ' + logFile);
       return;
     }

@@ -14,6 +14,6 @@
 - cordis peerDependency: не нужен — Config экспортируется как значение, apply(ctx) не импортирует cordis.
 
 ## Последствия
-- install_bundle ставит schemastery (и его zod) в профиль; версия зафиксирована под установленную DSH.
+- install_bundle ставит schemastery и его зависимости (`@deepseek-ai/cosmokit`, `@standard-schema/spec`); версия зафиксирована под установленную DSH.
 - configPath редактируется в UI на месте; прокси подхватывает новый путь при следующей активации (тумблер в Plugins).
 - Значения volatile-поля приходят в apply как ссылки (.get()); configPathOf поддерживает и plain-конфиги (тесты, старые loader'ы).

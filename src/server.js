@@ -475,6 +475,12 @@ export async function startServer(cfg, opts = {}) {
         return await passthroughTo(req, res, url, filesBase, 'files', '/v1/files/*', p);
       }
       if (p.startsWith('/v1/tools/')) {
+        // The tools passthrough has its own host and the client's auth; a named route must not silently
+        // forward that auth to it instead of the route's upstream.
+        if (route) {
+          safeLog({ dir: 'tools', route: '/v1/tools/*', ...upstreamTag, rejected: 403 });
+          return json(res, 403, { error: { message: 'tools passthrough is not available on named routes' } });
+        }
         const toolsBase = cfg.upstreams.tools?.baseURL;
         // fail-closed: without an configured tools host the client's auth must not go to a third party
         if (!toolsBase) { safeLog({ dir: 'tools', route: '/v1/tools/*', rejected: 403 }); return json(res, 403, { error: { message: 'tools upstream is not configured' } }); }

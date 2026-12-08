@@ -4,7 +4,7 @@ Starts `llm-guard` on the first Pi session and stops it when the last Pi process
 
 - Refcount: one `$TMPDIR/llm-guard-pi-<uid>-<port>/<pid>.json` per Pi process; stale PIDs are removed on the next stop or `/guard status`, not on start.
 - Ownership: only a guard started by this extension is stopped. A manually started instance or DSH's instance is used as-is and left running.
-- Verification: the port is used only after an A2 challenge-response proof — a fresh nonce is sent as `x-guard-challenge` and `authProof` must equal `HMAC-SHA256(<guardDir>/.guard-token, nonce)` (compared with `timingSafeEqual`). Anything else is not trusted: a foreign process that copies `{ok:true,guard:'llm-guard'}` is logged as `foreign process on :<port>`, reported to the UI as an error, never killed, and never reported as `guard up`; a missing/unreadable/malformed token file makes the instance unverified (fail-closed, error notify). After starting its own guard the extension waits for a verified proof before writing `started`.
+- Verification: the port is used only after an A2 challenge-response proof — a fresh nonce is sent as `x-guard-challenge` and `authProof` must equal `HMAC-SHA256(<guardDir>/.guard-token or $LLM_GUARD_TOKEN_FILE, nonce)` (compared with `timingSafeEqual`). Anything else is not trusted: a foreign process that copies `{ok:true,guard:'llm-guard'}` is logged as `foreign process on :<port>`, reported to the UI as an error, never killed, and never reported as `guard up`; a missing/unreadable/malformed token file makes the instance unverified (fail-closed, error notify). After starting its own guard the extension waits for a verified proof before logging `started pid=`.
 - Routing gate: if `models.json` no longer points any provider at `127.0.0.1:<port>/r/` (after `make pi-off`), the extension does not start a guard.
 - Shutdown: only `session_shutdown` with reason `quit` stops the guard; `reload`/`new`/`resume`/`fork` keep it for the next session.
 - Crash caveat: `SIGKILL` skips cleanup; the guard stays until the next Pi session removes the stale presence and, if it owns it, stops it.
@@ -19,7 +19,7 @@ make pi-uninstall    # remove the symlink only; models.json stays untouched (use
 
 The installer is idempotent, refuses to replace a real directory or a link that points elsewhere, and generates `config.json` without a pinned port: the port comes from the guard's `config.json`, so the extension and `pi-routes` cannot drift apart. An explicit `port` in the extension config still wins (temporary second instance). Tests cover the generated file, the port fallback and the conflict cases.
 
-`make pi-install --package` uses the documented Pi package flow (`pi install <repo>`, manifest `pi.extensions` in the root `package.json`) instead of a symlink; `make pi-uninstall --package` maps to `pi remove`.
+`make pi-install ARGS=--package` uses the documented Pi package flow (`pi install <repo>`, manifest `pi.extensions` in the root `package.json`) instead of a symlink; `make pi-uninstall ARGS=--package` maps to `pi remove`.
 
 Commands: `/guard` (health, verification, sessions, owner), `/guard setup` (config, `piProvider` routes, port match, guard state), `/guard on|off` (reuse `scripts/pi-routes.mjs`, no terminal needed), `/guard restart` (apply a `config.json` edit; the vault is cleared). The command offers TAB completion for its subcommands.
 

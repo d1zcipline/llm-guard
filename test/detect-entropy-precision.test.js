@@ -13,6 +13,8 @@ test('G4: URL and path fragments are not treated as entropy', () => {
     []);
   assert.deepEqual(entropy('/docs/adr/0009-guarded-and-trusted-subagent-boundaries.md'), []);
   assert.deepEqual(entropy('com/1aboveio/pi-better-harness/main/docs/image'), []);
+  // Mixed case + digits in a path used to bypass the pathLike guard: a path is a path, not a secret.
+  assert.deepEqual(entropy('see /Example/Path/2024/ArticleName'), []);
 });
 
 test('G4: padded base64 still qualifies', () => {

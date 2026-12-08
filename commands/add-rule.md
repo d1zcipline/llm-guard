@@ -1,6 +1,6 @@
 # Процедура: добавить правило детекта
 1. Опиши формат секрета и пример (выдуманный canary, не реальный).
-2. Добавь правило в src/rules.js (regex с флагами gd, group при необходимости) или слой в detect.js; задай priority.
+2. Добавь правило в src/rules.js (regex с флагами gd, group при необходимости) или слой в detect.js; при необходимости добавь тип в `PRIORITY` (src/detect.js), иначе priority = 1.
 3. Добавь тест в detect.test.js (или detect-hardening.test.js): положительный детект canary.
 4. Проверь перекрытия с EMAIL/GENERIC_ASSIGN/ENTROPY.
 ## Ручной чек-лист (артефактов в репозитории нет)

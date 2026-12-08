@@ -24,7 +24,7 @@ Node ≥ 22, из каталога пакета. Полный справочни
 
 ## Pi
 1. `make setup` — тот же `config.json`; для привязки нужны `routes.<name>.piProvider`.
-2. `make pi-install` — symlink расширения и генерация `pi-extension/config.json` (порт наследуется из `config.json`). Штатная альтернатива Pi — `pi install "$PWD"` (или `make pi-install --package`), откат — `pi remove "$PWD"`.
+2. `make pi-install` — symlink расширения и генерация `pi-extension/config.json` (порт наследуется из `config.json`). Штатная альтернатива Pi — `pi install "$PWD"` (или `make pi-install ARGS=--package`), откат — `pi remove "$PWD"`.
 3. `make pi-on` — провайдеры Pi начинают смотреть в `/r/<name>`.
 4. В Pi: `/guard setup` — проверка; после правки `config.json` — `/guard restart`.
 
@@ -33,4 +33,4 @@ Node ≥ 22, из каталога пакета. Полный справочни
 ## Общее
 - `config.json` читается один раз: правка требует рестарта прокси (`/guard restart` в Pi, тумблер плагина или `make start` в DSH); vault очищается, старые placeholder'ы не восстановятся.
 - `secretFiles` читает только прокси; агент и CLI их не читают и не печатают.
-- Best-effort: passthrough (`/v1/files*`, `/v1/tools/*`), кодированные и пересказанные секреты не покрыты — границы в `docs/security.md`.
+- Best-effort: passthrough (`/v1/files*`, `/v1/tools/*`), кодированные и пересказанные секреты вне текстовых вложений не покрыты — границы в `docs/security.md`.
