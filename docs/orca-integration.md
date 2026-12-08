@@ -66,10 +66,12 @@ launchd (KeepAlive) ── держит llm-guard запущенным
 - [x] `scripts/orca-install.mjs` с подкомандами `install|uninstall|status`:
   - [x] `--dry-run`, `--port`, `--dsh-home`, `--profile`, `--plist`, `--json`; откат — подкоманда `uninstall`.
   - [x] Проверяет `config.json` и наличие `~/.dsh/profiles/acp`.
-  - [x] Пишет `~/Library/LaunchAgents/dev.llm-guard.proxy.plist` (`RunAtLoad`, `KeepAlive{SuccessfulExit:false}`, `ThrottleInterval 5`, `WorkingDirectory` — каталог пакета, лог `~/Library/Logs/llm-guard.log` 0600).
-  - [x] `launchctl bootstrap gui/$UID`; `kickstart` только при bootstrap/reload, не при идемпотентном повторе.
+  - [x] Пишет `~/Library/LaunchAgents/dev.llm-guard.proxy.plist` (`RunAtLoad`, `KeepAlive{SuccessfulExit:false}`, `ThrottleInterval 5`, `WorkingDirectory` — каталог пакета, лог `~/Library/Logs/llm-guard.log` 0600); `--port` попадает в `ProgramArguments`, иначе сервер слушал бы `config.port`, а профиль указывал на другой порт.
+  - [x] Проверяет `config.json`/порт до bootstrap (занятый порт или `port: 0` — отказ, чтобы `KeepAlive` не зациклился на `EADDRINUSE`), `launchctl bootstrap gui/$UID`; `kickstart` только при bootstrap/reload.
+  - [x] Профиль пишется **только после verified health**; неудачный bootstrap/health откатывает plist и оставляет профиль без fail-closed маршрута. `status` показывает `STALE`, если `ProgramArguments` в plist не совпадает с текущим `src/server.js`.
   - [x] Вставляет managed-блок `# llm-guard: orca start/end` с `llm-deepseek.baseURL` и статическим `models` в `acp`-патч: заменяет `[]`, сохраняет чужие строки, отказывается при уже существующей строке `llm-deepseek`.
   - [x] `uninstall` удаляет только managed-блок; если строк не осталось — возвращает `[]`; вручную запущенный guard не убивается.
+  - [x] `waitForHealth` перечитывает токен на каждой попытке (первый старт создаёт `.guard-token`); quoted `- id: "llm-deepseek"` и `baseURL: ... # comment` распознаются.
 - [x] Makefile: `orca-install`, `orca-on`, `orca-off`, `orca-status`.
 
 Приёмка (выполнено): `make orca-install` → `make orca-status` → `make orca-off` (патч снова `[]`) → `make orca-install`.

@@ -6,7 +6,7 @@
 ## [Unreleased]
 
 ### Added
-- **Orca (DSH-чат)**: `make orca-install` ставит launchd-джобу `dev.llm-guard.proxy` (`RunAtLoad`, `KeepAlive`, лог `~/Library/Logs/llm-guard.log` 0600) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, меняющий `baseURL` только строки `llm-deepseek` (DeepSeek API). `make orca-status` / `make orca-off`; чужую строку `llm-deepseek` installer не перезаписывает. `DEEPSEEK_BASE_URL` намеренно не используется: он двигает и account-маршрут, из-за чего DeepSeek Account перестаёт отвечать.
+- **Orca (DSH-чат)**: `make orca-install` ставит launchd-джобу `dev.llm-guard.proxy` (`RunAtLoad`, `KeepAlive`, лог `~/Library/Logs/llm-guard.log` 0600) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, меняющий `baseURL` только строки `llm-deepseek` (DeepSeek API). Блок содержит статический `models` (V4.1 Flash / V4 Pro / V4 Flash): при локальном `baseURL` DSH не запрашивает официальный listing, и без списка Orca показывает только `deepseek-v4-flash`. Effort-варианты Orca берёт из live-каталога: у модели, открытой хотя бы раз, появляются Off/Low/High/Max. `make orca-status` / `make orca-off`; чужую строку `llm-deepseek` installer не перезаписывает. `DEEPSEEK_BASE_URL` намеренно не используется: он двигает и account-маршрут, из-за чего DeepSeek Account перестаёт отвечать.
 - `make doctor`: показывает `dsh:acp guarded/direct` (в том числе прямой baseURL в патче) и предупреждает `orca-autostart-missing`, если launchd-джоба не загружена. `--no-dsh` отключает скан.
 - `src/orca.js`: managed-блок `acp`-патча (upsert/remove/`profileRoute`), генерация plist; `scripts/orca-install.mjs`; `test/orca.test.js`.
 
