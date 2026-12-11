@@ -5,6 +5,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **DSH 0.3.0-alpha.1**: `engines.dsh` поднят с `^0.2.3-alpha.2` до `^0.3.0-alpha.1` — DSH 0.3.0-alpha.1 отказывал бандлу целиком (`incompatible-version`), из-за чего пропадали строка плагина, инструмент `llm_guard`, skill `llm-guard-setup`, страница настроек и автозапуск прокси. Правок кода не потребовалось: `tools.register`, `skills.register`, `configEditor.configuration()`, слоты `settings.section`/`plugins.row.config` и `dsh.client`-манифест не менялись, guides `v0.2.3-alpha.{2,3,4}` поверхностей плагина не касаются.
+
 ### Added
 - **Orca (DSH-чат)**: `make orca-install` ставит launchd-джобу `dev.llm-guard.proxy` (`RunAtLoad`, `KeepAlive`, лог `~/Library/Logs/llm-guard.log` 0600) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, меняющий `baseURL` только строки `llm-deepseek` (DeepSeek API). Блок содержит статический `models` (V4.1 Flash / V4 Pro / V4 Flash): при локальном `baseURL` DSH не запрашивает официальный listing, и без списка Orca показывает только `deepseek-v4-flash`. Effort-варианты Orca берёт из live-каталога: у модели, открытой хотя бы раз, появляются Off/Low/High/Max. `make orca-status` / `make orca-off`; чужую строку `llm-deepseek` installer не перезаписывает. `DEEPSEEK_BASE_URL` намеренно не используется: он двигает и account-маршрут, из-за чего DeepSeek Account перестаёт отвечать.
 - `make doctor`: показывает `dsh:acp guarded/direct` (в том числе прямой baseURL в патче) и предупреждает `orca-autostart-missing`, если launchd-джоба не загружена. `--no-dsh` отключает скан.

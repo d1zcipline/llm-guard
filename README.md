@@ -2,7 +2,7 @@
 
 Reverse-proxy между DSH/Pi/Orca (или любым OpenAI/Anthropic-клиентом) и провайдером: детектит секреты/PII в исходящих запросах, заменяет их placeholder'ами `[[GUARD_TYPE_8-16hex]]` и восстанавливает реальные значения в ответах, включая SSE-стриминг и аргументы tool-call. Реальные креды не уходят провайдеру; инструменты агента получают реальные значения. Это защита от случайной утечки, не строгая граница от adversarial-агента.
 
-Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`). DSH-бандл: `index.js` + `client.js` + `cordis.patch.yml` (dsh ^0.2.3-alpha.2); `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
+Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`). DSH-бандл: `index.js` + `client.js` + `cordis.patch.yml` (dsh ^0.3.0-alpha.1); `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
 
 ## Документация
 Единый источник правды по каждой теме — профильный док; README только вводит в проект.
