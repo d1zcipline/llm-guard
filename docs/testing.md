@@ -1,6 +1,6 @@
 # Тестирование llm-guard (и самой обвязки)
 
-По курсу Harness_ru: тестируем не продукт, а обвязку. `make test` — все suite'ы (ядро + Pi-extension + Orca), без сетевых вызовов к модели (mock-upstream). Вход — `scripts/test.mjs`: он сам перечисляет файлы suite'ов и передаёт их `node --test` (каталог-аргумент роняет часть сборок Node 22: `Cannot find module`), печатает план и наличие приложений (`pi`, `dsh`, `orca`), не запускает Pi-extension suite без установленного Pi. `make test ARGS=--all` — все suite'ы, `ARGS=--strict` — строгий прогон для CI.
+По курсу Harness_ru: тестируем не продукт, а обвязку. `make test` — ядро + Pi-extension + Orca-адаптер (`test/orca.test.js`), без сетевых вызовов к модели (mock-upstream); UI-плагин `orca-plugin/` в этот прогон не входит и проверяется отдельно через `make orca-plugin-check`. Вход — `scripts/test.mjs`: он сам перечисляет файлы suite'ов и передаёт их `node --test` (каталог-аргумент роняет часть сборок Node 22: `Cannot find module`), печатает план и наличие приложений (`pi`, `dsh`, `orca`), не запускает Pi-extension suite без установленного Pi. `make test ARGS=--all` — все suite'ы, `ARGS=--strict` — строгий прогон для CI.
 
 ## Карта тестов
 - detect.test.js — правила, vault, энтропия, allowlist, приоритеты. FP-проверка ручная (корпуса в репозитории нет).

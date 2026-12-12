@@ -6,8 +6,8 @@ Orca-плагин: статус-бар, панель покрытия и защ�
 
 ## Что показывает
 
-- **Статус-бар**: `guard` (verified), `guard: audit`, `guard: ?` (порт занят, личность не
-  подтверждена), `guard: down`, `guard: off`. Зелёный только после challenge-response по
+- **Статус-бар**: `guard` (verified), `guard: audit`, `guard: ?` (foreign/unverified или режим
+  не подтверждён), `guard: down`, `guard: off`. Зелёный только после challenge-response по
   `.guard-token`, а не просто «порт открыт».
 - **Панель**: покрытие (DeepSeek API, терминальные агенты), managed-маршрут
   `llm-deepseek`, последние записи audit (типы/счётчики, без значений), ошибки с рецептами.
@@ -16,8 +16,9 @@ Orca-плагин: статус-бар, панель покрытия и защ�
   маршрут не перечитывают — нужен новый чат.
 - **Хук `agent.launch.before`**: подставляет `ANTHROPIC_BASE_URL` (Claude Code) и
   `OPENAI_BASE_URL` (Codex) только для подтверждённого локального workspace. Если guard не
-  подтверждён, работает в `audit`-режиме или workspace неизвестен (null/ошибка/усечённый список),
-  запуск отклоняется (`onError: "deny"`, fail-closed), а не уходит напрямую.
+  подтверждён, работает в `audit`-режиме или workspace неизвестен, при
+  `strictAgentLaunch=true` (по умолчанию) запуск отклоняется; при `false` запуск разрешается
+  без env (fail-open). Ошибка самого хука отклоняет запуск (`onError: "deny"`).
 
 ## Чего не делает
 

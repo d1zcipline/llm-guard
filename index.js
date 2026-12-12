@@ -105,7 +105,7 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       if (args.action === 'init-config') {
         const res = initConfig(cfgPath);
         return { ...res, nextSteps: res.created
-          ? ['set upstreams.*.baseURL if your gateway differs from the defaults', 'point provider routes at the proxy: Settings → Models → provider → Edit → Customized settings → Base URL', 'reload the plugin or restart the proxy to apply']
+          ? ['set upstreams.*.baseURL if your gateway differs from the defaults', 'point provider routes at the proxy: Settings → Models → provider → Edit → Advanced settings → Base URL', 'reload the plugin or restart the proxy to apply']
           : ['config already exists; edit it and restart the proxy to apply'] };
       }
       let cfg = null;

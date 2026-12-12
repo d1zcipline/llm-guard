@@ -5,7 +5,7 @@ Node ≥ 22, из каталога пакета. Полный справочни
 ## DSH
 1. `make setup` — запишет валидный `config.json` (порт, режим, upstreams; старый файл — в backup). Или `cp config.example.json config.json`.
 2. Plugins → Add plugin → каталог этого пакета (либо `plugin_manager` `install_bundle`). DSH сам пишет профиль.
-3. Settings → Models → провайдер → Edit → Customized settings → Base URL:
+3. Settings → Models → провайдер → Edit → Advanced settings → Base URL:
    - Anthropic-протокол → `http://127.0.0.1:8787`
    - OpenAI-совместимый (api `openai-completions`) → `http://127.0.0.1:8787/v1`
    На странице плагина те же URL лежат на кнопках «Скопировать».

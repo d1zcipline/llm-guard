@@ -6,7 +6,7 @@
 Проект zero-dep (AGENTS.md): зависимости запрещены без ADR. Плагину нужна Config-схема строки (`configPath`), чтобы DSH settings-форма (`configForms`) могла редактировать путь к конфигу в UI. Loader принимает только Schemastery-схемы; `.volatile()` даёт правку на месте без рестарта плагина и публикацию поля в settings-зеркало клиента.
 
 ## Решение
-Добавить единственную зависимость `@deepseek-ai/schemastery` (~3.20.0-alpha.1 — версия установленной DSH 0.2.3-alpha.2, опубликована под тегом next). `export const Config = z.object({ configPath: z.string().volatile() })`. Остальной код остаётся zero-dep (node builtins + свои src/).
+Добавить единственную зависимость `@deepseek-ai/schemastery` (~3.20.0-alpha.1 — версия DSH на момент решения, 0.2.3-alpha.2; на 0.3.0-alpha.1 та же, опубликована под тегом next). `export const Config = z.object({ configPath: z.string().volatile() })`. Остальной код остаётся zero-dep (node builtins + свои src/).
 
 ## Отвергнутые альтернативы
 - Plain JSON Schema как Config: loader сравнивает и парсит конфиг по Schemastery-метаданным, чужой формат не принимается.

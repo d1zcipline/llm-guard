@@ -1,9 +1,9 @@
 # План: Orca как поддерживаемое приложение
 
-Статус: Фазы 0–4 реализованы (2026-12-08), Фаза 5 — опционально. Владелец: llm-guard.
-UX-план следующего шага (Orca-плагин, статус-бар, панель, покрытие) — [orca-ux-plan.md](orca-ux-plan.md).
+Статус: v1 реализован (2026-12-08), включая Orca-плагин. В v1 входят launchd/`acp`-патч, DeepSeek API, плагин со статус-баром/панелью/тумблером и hook Claude/Codex для локального workspace. Вне v1: DeepSeek Account, Qwen, WSL/SSH/VM, self-healing и Linux/Windows. Владелец: llm-guard.
+Исторический UX-план и границы v1 — [orca-ux-plan.md](orca-ux-plan.md); текущее состояние интеграции — этот документ.
 
-2026-12-08: в ветке `feat/orca-ux-plugin` добавлен `orca-plugin/` — статус-бар, панель покрытия, тумблер и хук `agent.launch.before` для Claude/Codex; `orca-install status --json` расширен (`state`/`coverage`/`audit`/`findings`). Плагин установлен в Orca (`local.llm-guard`) и проверен: статус-бар verified, панель, audit, env хука. DeepSeek Account по решению пользователя не покрывается и в панели не показывается; self-healing ещё нет.
+2026-12-08: в ветке `feat/orca-ux-plugin` добавлен `orca-plugin/` — статус-бар, панель покрытия, тумблер и хук `agent.launch.before` для Claude/Codex; `orca-install status --json` расширен (`state`/`coverage`/`audit`/`findings`). Плагин установлен в Orca (`local.llm-guard`) и проверен: health verified, статус-бар `guard`, панель, audit, env хука. DeepSeek Account по решению пользователя не покрывается и в панели не показывается; self-healing ещё нет. Это состояние вошло в v1; отдельного этапа «Фаза 5» больше нет.
 
 ## Цель
 
@@ -29,8 +29,10 @@ Orca запускает агентов (DSH, Pi, Qwen Code, Claude/Codex в те
 | Orca DSH chat, модель DeepSeek API (`deepseek-official`) | да | `llm-deepseek.baseURL` в `acp`-патче |
 | Orca DSH chat, модель DeepSeek Account (`deepseek-account`) | **нет** | account endpoint/токен; патч его не трогает |
 | Orca Pi | да, если включён `make pi-on` | существующий Pi-механизм (`~/.pi/agent/models.json`) |
-| Orca Claude/Codex/Qwen в терминале | позже, Фаза 5 | env-инъекция через Orca-плагин |
-| WSL/SSH/paired Orca | нет | guard слушает только loopback |
+| Orca Claude/Codex в терминале (локальный workspace) | да | hook `agent.launch.before` через Orca-плагин |
+| Orca Qwen Code в терминале | **нет** (v1) | hook покрывает только Claude/Codex; Qwen не проверен |
+| Linux/Windows | **нет** | v1 — macOS/launchd; systemd/Windows — позже |
+| WSL/SSH/paired Orca/VM | нет | guard слушает только loopback |
 
 ## Архитектура
 
@@ -45,12 +47,12 @@ Orca DSH chat (deepseek-account)
 launchd (KeepAlive) ── держит llm-guard запущенным
 ```
 
-Почему launchd, а не плагин Orca:
+Почему автозапуск через launchd, а не lifecycle плагина:
 
 - автозапуск при логине раньше Orca, переживает рестарт Orca;
 - `KeepAlive` поднимает упавший прокси;
 - нет orphan-процессов и ленивого старта worker'а плагина;
-- Orca-плагин для этого не нужен.
+- Orca-плагин управляет включением и показывает состояние, но не держит процесс; иначе guard зависел бы от worker'а Orca.
 
 ## Фаза 0. Spike (0.5 дня) — выполнено 2026-12-08
 
@@ -103,8 +105,8 @@ launchd (KeepAlive) ── держит llm-guard запущенным
 - [x] Юнит: plist (XML-экранирование путей, абсолютный node, `KeepAlive`) — `test/orca.test.js`.
 - [x] Тест: `doctor` видит `dsh:acp guarded`; прямой baseURL — `direct` + `unprotected` — `test/doctor.test.js`.
 - [x] Тесты не вызывают `launchctl` напрямую; `doctor`-тест на macOS может дернуть `launchctl print`, если у разработчика установлен реальный plist (на чистой машине — нет).
-- [ ] Автотеста на install/uninstall нет: откат проверен вручную (`install` → `uninstall` → `install`); чистые `setProfilePatch`/`removeProfilePatch` покрыты.
-- [x] `make test` — 395/395 pass (2026-12-08, после UX-ветки).
+- [ ] Полного E2E install/uninstall нет (`install` пишет launchd/plist и требует macOS): откат проверен вручную (`install` → `uninstall` → `install`); есть тест отказа `install` при account-`baseURL` (`test/orca.test.js`), чистые `setProfilePatch`/`removeProfilePatch` покрыты.
+- [x] `make test` — 395/395 pass (снимок 2026-12-08, после UX-ветки; текущий счётчик может отличаться).
 
 ## Изменяемые файлы
 
@@ -150,14 +152,13 @@ make canary          # без ключей, оба протокола
 - **Переезд репозитория/node ломает plist.** `orca-install` перезаписывает plist; `orca-status` проверяет путь к `src/server.js` и покажет `STALE` при переезде, но смену node не видит.
 - **macOS-only.** Linux (systemd user unit) и Windows — отдельная задача.
 
-## Вне scope
+## Вне scope v1
 
 - Фоллбэк на прямой запрос (отменён).
-- Orca-плагин и env-инъекция для Claude/Codex/Qwen (Фаза 5, отдельный релиз).
+- DeepSeek Account, Qwen Code, WSL/SSH/paired Orca/VM, self-healing и Linux/Windows.
 - `DEEPSEEK_BASE_URL` в `~/.dsh/.env` — отказ от него: ломает DeepSeek Account.
-- WSL/SSH/paired Orca.
 - Маскирование `/v1/tools/*` (passthrough).
 
-## Фаза 5 (частично реализована в `feat/orca-ux-plugin`)
+## Orca-плагин (входит в v1)
 
-Orca-плагин `llm-guard-orca`: `trusted-worker`, hook `agent.launch.before`, статическая инъекция `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` для локальных терминальных агентов. Без fallback: env подставляется всегда; если guard недоступен, запрос падает (fail-closed), а status bar плагина показывает `llm-guard: down`. Перед началом фазы согласовать список агентов и их env-переменные.
+Orca-плагин `llm-guard` (manifest id; при локальной установке — `local.llm-guard`): `trusted-worker`, статус-бар (`guard`, `guard: audit`, `guard: ?`, `guard: down`, `guard: off`), панель покрытия, тумблер и hook `agent.launch.before` для Claude/Codex в локальном workspace. DeepSeek Account, Qwen и WSL/SSH/VM не покрыты; self-healing и Linux/Windows не входят в v1. Для Claude/Codex env подставляется только подтверждённому локальному workspace. При `strictAgentLaunch=true` (по умолчанию) недоступный guard, audit-режим или неизвестный workspace отклоняют запуск; при `false` запуск разрешается без env (fail-open). Ошибка хука отклоняет запуск (`onError: "deny"`), статус-бар показывает `guard: down`.

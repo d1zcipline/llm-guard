@@ -1,7 +1,8 @@
 # План: UX-интеграция llm-guard в Orca
 
-Статус: в работе, ветка `feat/orca-ux-plugin`. Владелец: llm-guard. База: Orca 1.4.299,
-DSH 0.2.3-alpha.2, текущая интеграция `docs/orca-integration.md` (фазы 0–4).
+Статус: v1 реализован и слит (2026-12-08; ветка `feat/orca-ux-plugin`). Открыты только пункты фазы 6:
+self-healing патча, `hideAccountModels`, Linux/Windows и прочие улучшения. Владелец: llm-guard.
+База: Orca 1.4.299 (на момент v1), DSH 0.3.0-alpha.1; текущая интеграция — [docs/orca-integration.md](orca-integration.md).
 
 ## Статус реализации
 
@@ -20,8 +21,8 @@ DSH 0.2.3-alpha.2, текущая интеграция `docs/orca-integration.md
 Ниже — целевой UX-дизайн. В v1 фактически реализованы 4 настройки (`enabled`, `guardDir`,
 `coverAgents`, `strictAgentLaunch`), 4 команды (`check`, `enable`, `disable`, `repair`) и статус-бар
 без `guard: fix`. `port`/`autostart` в v1 не настраиваются (порт берётся из `config.json`, autostart
-всегда launchd), `restart`, `hideAccountModels`, fs.watch и авто-ремонт — план (фазы 5–6). Панель v1
-показывает DeepSeek API и терминальных агентов; строки Account и Pi — целевой макет.
+всегда launchd), `restart`, `hideAccountModels`, fs.watch и авто-ремонт — план (фаза 6). Панель v1
+показывает DeepSeek API и терминальных агентов; строка Account скрыта, Pi — целевой макет.
 
 ## Зачем
 
@@ -37,7 +38,7 @@ DSH 0.2.3-alpha.2, текущая интеграция `docs/orca-integration.md
 | 4 | Fail-closed без объяснения | при упавшем guard чат просто не отвечает; причина и рецепт — в доке |
 | 5 | Правка профиля Orca не видна | Orca может перезаписать `acp`-патч, и никто не узнает |
 | 6 | Смена `config.json` требует рестарта | нет кнопки «перезапустить guard», vault очищается незаметно |
-| 7 | Терминальные агенты (Claude/Codex/Qwen) не покрыты | пользователь считает, что защищён весь Orca |
+| 7 | Терминальные агенты (Qwen; Claude/Codex закрывает hook v1) не покрыты | пользователь считает, что защищён весь Orca |
 | 8 | macOS + launchd | на Linux/Windows интеграции нет |
 
 Цель: **один переключатель в Orca, честный статус, явное покрытие, fail-closed с действием**.
@@ -53,7 +54,7 @@ DSH 0.2.3-alpha.2, текущая интеграция `docs/orca-integration.md
    панели; непокрытое не прячется.
 4. **Fail-closed, но с выходом.** Guard недоступен → запуск агента отклоняется с короткой причиной
    и ссылкой на панель/настройку. Пользователь всегда может выключить защиту осознанно.
-5. **Self-healing.** Плагин сам возвращает managed-патч после обновления Orca, показывает STALE
+5. **Self-healing (фаза 6).** Плагин сам возвращает managed-патч после обновления Orca, показывает STALE
    plist, предлагает «Починить» одной кнопкой.
 6. **Секретов в UI нет.** Плагин не читает `secretFiles`, не показывает токен и значения; аудит —
    только типы/счётчики/статусы.
@@ -97,7 +98,7 @@ Orca
 |---|---|---|---|
 | verified, mask, маршрут guarded | `check` / success | `guard` | `llm-guard: защищено · :8787` (счётчик маскирований — план) |
 | verified, mode=audit | `warning` / warning | `guard: audit` | `только журнал, трафик НЕ маскируется` |
-| порт занят, личность не доказана | `warning` / warning | `guard: ?` | `порт занят процессом без валидного .guard-token` |
+| foreign/unverified или режим не подтверждён | `warning` / warning | `guard: ?` | `порт занят без валидного .guard-token или режим не подтверждён` |
 | guard down при включённой защите | `error` / danger | `guard: down` | `запросы не уйдут: fail-closed. Открыть панель` |
 | защита выключена | `close` / neutral | `guard: off` | `запросы идут напрямую` |
 | маршрут пропал / plist STALE | `warning` / warning | `guard: fix` | **план**: в v1 отдельного состояния нет, работает `guard: ?`/`guard: down` + findings панели |
@@ -147,7 +148,7 @@ Orca
 | `autostart` | enum `launchd`/`reuse` | `launchd` | **не в v1**: autostart всегда launchd; режим `reuse` — план фазы 6 |
 | `coverAgents` | boolean | `true` | env-инъекция терминальным агентам |
 | `strictAgentLaunch` | boolean | `true` | guard недоступен → отклонить запуск агента |
-| `hideAccountModels` | boolean | `false` | (фаза 5) спрятать незащищённые account-модели |
+| `hideAccountModels` | boolean | `false` | (фаза 6) спрятать незащищённые account-модели |
 
 `mode` (mask/audit) плагин показывает, но не меняет в v1: это `config.json` guard и требует
 рестарта. Кнопка «Перезапустить» — план фазы 6 (в v1 нет); при рестарте vault очищается.
@@ -196,9 +197,9 @@ Orca
 
 ### DeepSeek Account
 
-Сейчас — честное «не покрыто» и подсказка выбрать API-модель. Отдельная фаза 5 пытается закрыть
-разрыв (см. ниже); если не выйдет — остаётся предупреждение + опция `hideAccountModels`, которая
-прячет account-провайдера из пикера, чтобы нельзя было выбрать незащищённый маршрут по ошибке.
+Сейчас — честное «не покрыто» и подсказка выбрать API-модель. Account-спайк в v1 не входит и
+покрытие Account не делаем; предупреждение остаётся. Опция `hideAccountModels` (фаза 6) сможет
+спрятать account-провайдера из пикера, чтобы нельзя было выбрать незащищённый маршрут по ошибке.
 
 ## Технические решения
 
@@ -263,9 +264,9 @@ health. Плагин вызывает его и показывает состо�
 Важно: хук не должен ждать дольше 2 с. Проверку `workspace.list` и health делаем по кэшу; в
 холодном старте — один короткий probe, иначе deny.
 
-### 5. DeepSeek Account: спайк на полное покрытие
+### 5. DeepSeek Account: спайк на полное покрытие (вне v1)
 
-В DSH 0.2.3-alpha.2 нашлись точки, которых не было в исходном плане:
+В DSH 0.2.3-alpha.2 (исторический спайк; в v1 Account не входит) нашлись точки, которых не было в исходном плане:
 
 - `@deepseek-ai/dsh-llm-deepseek-account` принимает `baseURL` (общий `deepSeekConfigFields`);
 - сервис `dsh-deepseek-account` принимает `inferenceOrigin` (по умолчанию
@@ -297,7 +298,7 @@ health. Плагин вызывает его и показывает состо�
 и проксирование `GET /models` (account смотрит в корень origin, а не в `/r/...`) на
 `https://api.deepseek.com/models`.
 
-Спайк (0.5–1 день) с критерием: `orca agent models --agent dsh` показывает account-модели,
+Исторический спайк (0.5–1 день, вне v1) с критерием: `orca agent models --agent dsh` показывает account-модели,
 account-чат отвечает, audit содержит egress, `ACCOUNT_SIGN_IN_REQUIRED` нет. Если токен не
 отпускается или ломается sign-in — откат, остаётся UX-предупреждение. Это самый большой возможный
 выигрыш: исчезает главный кейс «выбрал не ту модель и утёк секрет».
@@ -306,13 +307,13 @@ account-чат отвечает, audit содержит egress, `ACCOUNT_SIGN_IN
 
 | Фаза | Что | Дни | Приёмка |
 |---|---|---|---|
-| 0 | Спайк: hook `agent.launch.before` для claude/codex; Account-гипотеза; чтение `.guard-token` воркером | 1 | hook и proof покрыты unit-тестами; account-спайк ещё не проведён |
-| 1 | `orca-install status --json` v2: coverage/audit/findings/коды ошибок; `repair`; тесты | 1–2 | сделано: `make test` — 395/395 |
-| 2 | Каркас плагина: manifest, воркер, settings, статус-бар, notifications, enable/disable через installer | 2–3 | сделано: `validate`/`check`/`test`; живой тумблер — после approve |
-| 3 | Панель: покрытие, маршрут, аудит, действия, onboarding; иконка-щит; `hideAccountModels` | 2–3 | панель и 4 сценария `check` готовы; `hideAccountModels` — нет |
+| 0 | Спайк: hook `agent.launch.before` для claude/codex; Account-гипотеза; чтение `.guard-token` воркером | 1 | hook и proof покрыты unit-тестами; account-спайк не входит в v1 |
+| 1 | `orca-install status --json` v2: coverage/audit/findings/коды ошибок; `repair`; тесты | 1–2 | сделано: `make test` — 395/395 (снимок 2026-12-08; не текущий счётчик) |
+| 2 | Каркас плагина: manifest, воркер, settings, статус-бар, notifications, enable/disable через installer | 2–3 | сделано: `validate`/`check`/`test`; тумблер и панель проверены в живой Orca (2026-12-08) |
+| 3 | Панель: покрытие, маршрут, аудит, действия, onboarding; иконка-щит | 2–3 | панель и 4 сценария `check` готовы; `hideAccountModels` — фаза 6 |
 | 4 | Хук терминальных агентов: claude/codex, local-only, fail-closed, тесты `mountWorker` | 2 | тесты: env, deny, WSL-pass, неизвестный агент; живой egress ещё нет |
 | 5 | Account: **снято по решению пользователя** (используется только DeepSeek API); в UI строка Account не показывается | — | — |
-| 6 | Доводка: self-healing патча, doctor, docs, INSTALL, CHANGELOG, опционально Linux/Windows | 2 | `make test`, `make doctor` без error; живой E2E; документация |
+| 6 | Доводка: self-healing патча, `hideAccountModels`, Linux/Windows; документация/CHANGELOG уже обновлены | 2 | `make test`, `make doctor` без error; живой E2E |
 
 Итого ~10–14 дней. Фазы 1–2 можно вести параллельно с 0, если спайк не блокирует API.
 
@@ -324,16 +325,16 @@ account-чат отвечает, audit содержит egress, `ACCOUNT_SIGN_IN
 - `orca-plugin/src/worker.ts` — lifecycle, settings, status bar, hooks;
 - `orca-plugin/src/panel.tsx` — components-панель;
 - `orca-plugin/src/protocol.ts` — типизированные requests/events;
-- `orca-plugin/src/*.test.ts` — `orca plugin test`;
+- `orca-plugin/src/worker.test.ts` и `orca-plugin/src/panel.test.tsx` — `orca plugin test`;
 - `docs/orca-ux-plan.md` — этот план.
 
 Правки:
 
 - `scripts/orca-install.mjs` — `status --json` v2, `repair`, коды ошибок;
-- `src/orca.js` — суффикс моделей, экспериментальный account-патч (за флагом);
+- `src/orca.js` — суффикс моделей (account-патч в v1 не используется);
 - `scripts/doctor.mjs` — учитывать плагин (не требовать launchd, если выбран `reuse`), находить
   расхождение статус-бара и факта;
-- `Makefile` — `orca-plugin-install`, `orca-plugin-dev`;
+- `Makefile` — `orca-plugin-check`, `orca-plugin-dev` (отдельной install-цели нет);
 - `README.md`, `INSTALL.md`, `docs/operations.md`, `docs/security.md`, `docs/testing.md`,
   `docs/orca-integration.md`, `CHANGELOG.md`.
 
@@ -388,7 +389,8 @@ account-чат отвечает, audit содержит egress, `ACCOUNT_SIGN_IN
 ## Проверка готовности
 
 ```sh
-make test                  # ядро + Orca + плагин-guard тесты
+make test                  # ядро + Pi + Orca-адаптер
+make orca-plugin-check     # 22 теста Orca-плагина (отдельно)
 make doctor                # без severity=error
 make orca-status           # plist/profile/health
 orca plugin validate orca-plugin --json
@@ -404,14 +406,12 @@ orca plugin shot <key> --panel llm-guard   # глазами проверить �
 3. Остановить guard при включённом плагине → статус-бар красный, запуск Claude/Codex отклонён с
    причиной; чат Orca падает fail-closed.
 4. `make orca-off` руками стереть managed-блок → панель показывает finding `route-direct` → «Переприменить» возвращает блок (`guard: fix` — план фазы 6).
-5. (Если фаза 5 удалась) account-чат: egress в audit, ответ получен, `ACCOUNT_SIGN_IN_REQUIRED` нет.
+5. Account-чат — вне v1: идёт напрямую, egress-записей в audit нет (ожидаемо).
 
-## Открытые вопросы
+## Решения по открытым вопросам (v1)
 
-1. Плагин живёт в этом репозитории (`orca-plugin/`) или отдельным репо? Для каталога Orca нужен
-   GitHub-owner; `local`-папка годится только для dev.
-2. Нужен ли режим «guard как дочерний процесс Orca» уже в v1 (Linux/Windows, нежелание login item)
-   или launchd достаточно?
-3. Прятать ли account-модели по умолчанию при включённой защите? Безопаснее, но это отнимает
-   возможность.
-4. Кто владеет текстами статусов (ru/en)? Панель и уведомления — русские в v1 или сразу i18n?
+1. Плагин живёт в этом репозитории (`orca-plugin/`), не в отдельном репо; `local`-папка — для dev.
+2. Отдельный режим «guard как дочерний процесс Orca» в v1 не нужен: autostart остаётся через launchd;
+   Linux/Windows — фаза 6.
+3. Account-модели по умолчанию не прячем: DeepSeek Account не входит в v1, `hideAccountModels` — фаза 6.
+4. Тексты статусов и панели в v1 русские; i18n — позже.

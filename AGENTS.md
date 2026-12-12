@@ -10,10 +10,10 @@
 
 ## Как проверить свою работу
 - Быстрая петля: `make quick` — юнит-тесты детекта/mask/sse, < 1 с.
-- Полная проверка: `make test` — все suite'ы, включая интеграцию с mock-upstream, regression, Pi-extension, Orca и CLI (`doctor`/`canary`/`setup`). Вход — `scripts/test.mjs`: он сам перечисляет файлы (каталог-аргумент роняет часть сборок Node: `Cannot find module`) и печатает план с наличием приложений (`pi`, `dsh`, `orca`); Pi-suite без установленного Pi не запускается (причина видна), `make test ARGS=--all` — все suite'ы, `make test ARGS=--strict` — строгий прогон (нет приложения/возможности ОС = падение).
+- Полная проверка: `make test` — ядро + Pi-extension + Orca-адаптер (`test/orca.test.js`), включая интеграцию с mock-upstream, regression и CLI (`doctor`/`canary`/`setup`); UI-плагин `orca-plugin/` проверяется отдельно через `make orca-plugin-check`. Вход — `scripts/test.mjs`: он сам перечисляет файлы (каталог-аргумент роняет часть сборок Node: `Cannot find module`) и печатает план с наличием приложений (`pi`, `dsh`, `orca`); Pi-suite без установленного Pi не запускается (причина видна), `make test ARGS=--all` — все suite'ы, `make test ARGS=--strict` — строгий прогон (нет приложения/возможности ОС = падение).
 - Совместимость с DSH: `make dsh-check` — манифест (нет `engines.dsh`/peerDependencies), `schemastery`, поверхности бандла, `baseURL`/account в профилях.
 - Локальная проверка поведения: `make doctor` (конфиг, verified health, маршруты DSH/Pi/Orca, drift), `make orca-status` (launchd + acp-патч) и `make canary` (маскирование/restore без ключей; mock-upstream). Живой прогон через провайдера — `commands/canary-run.md`.
-- Задача сделана, когда `make test` возвращает 0, `make doctor` не даёт находок severity=error и `make dsh-check` не возвращает error.
+- Задача сделана, когда `make test` возвращает 0, `make doctor` не даёт находок severity=error и `make dsh-check` не возвращает error; если менялся `orca-plugin/`, дополнительно `make orca-plugin-check` возвращает 0.
 
 ## Ограничения (проверяемые)
 - Нельзя логировать значения секретов и auth-заголовки: `audit.jsonl` — только метаданные (типы/счётчики/пути/статусы), без значений и placeholder-id. `.guard-token` — runtime-credential (64 hex, 0600, в `.gitignore`, не публикуется в npm): не коммитить, не логировать, не печатать, не передавать по сети — аутентификация health только challenge-response (`x-guard-challenge` → `authProof=HMAC(token, nonce)`).
