@@ -2,7 +2,7 @@
 
 Reverse-proxy между DSH/Pi/Orca (или любым OpenAI/Anthropic-клиентом) и провайдером: детектит секреты/PII в исходящих запросах, заменяет их placeholder'ами `[[GUARD_TYPE_8-16hex]]` и восстанавливает реальные значения в ответах, включая SSE-стриминг и аргументы tool-call. Реальные креды не уходят провайдеру; инструменты агента получают реальные значения. Это защита от случайной утечки, не строгая граница от adversarial-агента.
 
-Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`). DSH-бандл: `index.js` + `client.js` + `cordis.patch.yml` (dsh ^0.3.0-alpha.1); `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
+Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`). DSH-бандл: `index.js` + `client.js` + `cordis.patch.yml`; версия DSH не ограничена (см. «Совместимость с DSH»). `locale/{en,ru}.json` — название/описание плагина в UI DSH, `icon.svg` — иконка.
 
 ## Документация
 Единый источник правды по каждой теме — профильный док; README только вводит в проект.
@@ -12,12 +12,20 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 - [docs/orca-integration.md](docs/orca-integration.md) — Orca: launchd, патч `acp`-профиля, account-маршрут, границы.
 - [docs/orca-ux-plan.md](docs/orca-ux-plan.md) — план UX-интеграции: Orca-плагин, статус-бар, панель, покрытие.
 - [docs/security.md](docs/security.md) — модель угроз, границы защиты, vault trade-off, аутентификация reuse, остаточные риски.
-- [docs/testing.md](docs/testing.md) — карта 395 тестов, canary, правило regression.
+- [docs/testing.md](docs/testing.md) — карта тестов, canary, правило regression.
 - [INSTALL.md](INSTALL.md) — короткий путь установки для DSH и Pi.
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
 - [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/init-config/apply-overrides/remove-overrides).
 - [CHANGELOG.md](CHANGELOG.md) — история релизов (Keep a Changelog, SemVer).
+
+## Совместимость с DSH
+`package.json` не объявляет `engines.dsh` и `@deepseek-ai` peerDependencies: DSH грузит бандл на любой версии, отказа `incompatible-version` больше нет. Интеграция best-effort: `src/dsh-compat.js` оборачивает `tools`/`skills`/`configEditor`; если сервиса нет или его API сломался, регистрация становится no-op с причиной (на каждый недоступный сервис — warn), а итоговая строка `llm-guard: dsh integration=full|degraded: ...` называет причины. Прокси-ядро и страница настроек от этих сервисов не зависят.
+
+После обновления DSH:
+1. `make dsh-check` — манифест (нет `engines.dsh`/peerDependencies), `@deepseek-ai/schemastery`, поверхности бандла, `baseURL` и account-`baseURL` в `~/.dsh/profiles/*/cordis.patch.yml`; `--json` для машинного разбора. Exit 1 на `engines.dsh`/peerDependencies, нерезолвящемся `schemastery`, `baseURL` на account-строке и нечитаемом `package.json`; exit 2 на неизвестный флаг. Account-строка определяется по id, содержащему `account`.
+2. `make doctor` — guard, маршруты, `protected` и находки. Если обновление DSH сбросило профиль, верните Base URL или выполните `llm_guard action=apply-overrides` (только по явной просьбе).
+3. DeepSeek Account идёт напрямую и не маскируется: override его строки не ставится (`isAccountRoute`), `DEEPSEEK_BASE_URL` запрещён — он двигает и account-маршрут.
 
 ## Быстрый старт
 Режимы (DSH-плагин, Orca, Pi, ручной запуск) могут сочетаться; прокси один на порт.
@@ -52,7 +60,7 @@ make health           # проверка (при другом port: make health 
 make doctor           # конфиг + health + маршруты DSH/Pi/Orca + находки с рецептами
 make canary           # маскирование/restore на обоих протоколах без ключей
 make orca-install     # launchd + патч acp-профиля для Orca; orca-status / orca-off
-make test             # 395 тестов (ядро + Pi-extension + Orca); make quick — быстрая юнит-петля
+make test             # все suites (ядро + Pi-extension + Orca); make quick — быстрая юнит-петля
 make orca-plugin-check # Orca-плагин: validate + test (нужен orca CLI)
 make clean            # сносит test/.tmp (per-run конфиги и mock-логи прогонов)
 ```
@@ -99,4 +107,4 @@ make pi-uninstall    # убрать symlink (models.json не трогает —
 - Не сканируются passthrough-маршруты, бинарные поля, base64/кодированные и семантические секреты вне текстовых вложений (text/* base64 декодируются и маскируются); энтропия opt-in. Границы защиты — `docs/security.md`.
 
 ## Проверено
-395 тестов (`make test`: детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, Orca patch/plist/doctor, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.
+`make test` — все suites (детект/Unicode/ReDoS, mask/restore обоих протоколов, SSE, вложения, энтропия, интеграция с mock-upstream, валидация конфига, fail-closed, audit, DSH-плагин, Pi-extension, Orca patch/plist/doctor, installer, doctor/drift, canary, setup-wizard) + `make canary` без ключей (mock-upstream, оба протокола) + живой canary через DSH (`commands/canary-run.md`). Карта тестов — `docs/testing.md`.

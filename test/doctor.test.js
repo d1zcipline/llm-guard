@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
-import { doctorFindings, configHashOf } from '../src/doctor.js';
+import { doctorFindings, protectedState, configHashOf } from '../src/doctor.js';
 import { loadConfig } from '../src/config.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -247,5 +247,55 @@ test('doctor --json is machine-readable and never prints the token', async (t) =
   const parsed = JSON.parse(res.stdout);
   assert.equal(parsed.health.guard, true);
   assert.equal(parsed.routes.some(r => r.route === 'pi:deepseek' && r.guarded), true);
+  assert.deepEqual(parsed.accountRoutes, []);
+  assert.equal(typeof parsed.deepseekBaseUrl, 'boolean');
+  assert.equal(parsed.protected, true, 'verified mask guard behind a guarded route');
   assert.equal(res.stdout.includes(fs.readFileSync(tokenFile, 'utf8')), false);
+});
+
+test('doctor reports an account baseURL override and fails the check', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('account-cli-token');
+  const configPath = writeConfig('account-cli.json', guardConfig(port, { auditFile: tmpFile('account-cli-audit.jsonl', '') }));
+  const profiles = path.join(tmpDir, `${runId}-account-cli-profiles`);
+  fs.mkdirSync(path.join(profiles, 'acp'), { recursive: true });
+  created.push(profiles);
+  fs.writeFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), '- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n');
+
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /account: OVERRIDE/);
+  assert.match(res.stdout, /account-guard-override/);
+});
+
+test('doctorFindings rejects a baseURL override on the DeepSeek Account route', () => {
+  const f = doctorFindings({
+    health: { guard: true, mode: 'mask' },
+    cfg: { port: 8787, mode: 'mask' },
+    routes: [{ guarded: true }],
+    accountRoutes: [{ route: 'llm-deepseek-account', baseURL: 'https://api.deepseek.com' }],
+  });
+  const finding = f.find(item => item.code === 'account-guard-override');
+  assert.equal(finding.severity, 'error');
+  assert.equal(finding.message, 'the DeepSeek Account route has a baseURL override: llm-deepseek-account; account traffic must go direct');
+  assert.equal(finding.remedy, 'remove baseURL from the DeepSeek Account row (it is not guarded)');
+  assert.equal(doctorFindings({ health: { guard: true, mode: 'mask' }, cfg: { port: 8787, mode: 'mask' }, routes: [{ guarded: true }] }).some(item => item.code === 'account-guard-override'), false);
+});
+
+test('doctorFindings rejects DEEPSEEK_BASE_URL because it moves the account route too', () => {
+  const f = doctorFindings({ health: null, cfg: { port: 8787 }, routes: [], deepseekBaseUrl: true });
+  const finding = f.find(item => item.code === 'account-env-override');
+  assert.equal(finding.severity, 'error');
+  assert.equal(finding.message, 'DEEPSEEK_BASE_URL is set; it moves both the API and the Account route and breaks DeepSeek Account');
+  assert.equal(finding.remedy, 'unset DEEPSEEK_BASE_URL; point only the llm-deepseek API row at the guard');
+});
+
+test('protectedState needs a verified mask guard behind a guarded route', () => {
+  const routes = [{ guarded: true }, { guarded: false }];
+  assert.equal(protectedState({ guard: true, mode: 'mask' }, routes), true);
+  assert.equal(protectedState({ guard: true, mode: 'audit' }, routes), false);
+  assert.equal(protectedState(null, routes), false);
+  assert.equal(protectedState({ guard: false, mode: 'mask' }, routes), false);
+  assert.equal(protectedState({ guard: true, mode: 'mask' }, [{ guarded: false }]), false);
+  assert.equal(protectedState({ guard: true, mode: 'mask' }, []), false);
 });

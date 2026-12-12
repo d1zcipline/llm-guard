@@ -1,4 +1,5 @@
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { editorEdit, editorEntries } from './dsh-compat.js';
 
 const LOOPBACK = '(?:127\\.0\\.0\\.1|localhost|\\[::1\\])';
 // A named route is a guard route on any port (a second instance is still a guard); the root form is this instance.
@@ -13,6 +14,23 @@ function guardedUrl(baseURL, port) {
 
 function originOf(url) {
   try { return new URL(url).origin; } catch { return null; }
+}
+
+// The DeepSeek Account route authenticates against its own endpoint; a baseURL override breaks it and must never be
+// routed through the guard. The id is the only stable marker across DSH versions.
+export function isAccountRoute(id) {
+  return typeof id === 'string' && /account/i.test(id);
+}
+
+// Rows that already carry an Account baseURL override; the caller reports them instead of silently ignoring the breakage.
+export function accountRoutes(configs) {
+  const routes = [];
+  for (const { id, config } of configs ?? []) {
+    if (!isAccountRoute(id)) continue;
+    const baseURL = config?.baseURL;
+    if (typeof baseURL === 'string' && baseURL !== '') routes.push({ route: id, baseURL });
+  }
+  return routes;
 }
 
 // Which provider routes point at the guard. configs: live row configs [{id, config, override}].
@@ -35,6 +53,8 @@ export function overridePlan(configs, port, routes) {
   const want = routes ? new Set(routes) : null;
   const plan = [];
   for (const { id, config, override } of configs ?? []) {
+    // Always, even when explicitly requested: pointing Account at the guard breaks its own auth flow.
+    if (isAccountRoute(id)) { plan.push({ route: id, skip: 'account route is never proxied' }); continue; }
     if (id === 'llm-deepseek') {
       if (want && !want.has(id)) continue;
       const previous = config?.baseURL ?? null;
@@ -98,9 +118,9 @@ export async function applyOverrides({ editor, configs, port, routes, stateFile 
   writeState(stateFile, state);
   const applied = [];
   for (const p of changes) {
-    const entry = editor.entries().find(e => e.options.id === p.entryId);
+    const entry = editorEntries(editor).find(e => e.options.id === p.entryId);
     if (!entry) throw new Error('llm-guard: config entry not found: ' + p.entryId);
-    await editor.edit(entry, (current, inherited) => {
+    await editorEdit(editor, entry, (current, inherited) => {
       const merged = { ...inherited, ...current };
       if (p.provider) {
         const providers = { ...merged.providers };
@@ -122,9 +142,9 @@ export async function removeOverrides({ editor, stateFile }) {
     const { previous, own } = state[route];
     const entryId = route.split(':')[0];
     const provider = route.includes(':') ? route.slice(entryId.length + 1) : null;
-    const entry = editor.entries().find(e => e.options.id === entryId);
+    const entry = editorEntries(editor).find(e => e.options.id === entryId);
     if (!entry) throw new Error('llm-guard: config entry not found: ' + entryId);
-    await editor.edit(entry, (current, inherited) => {
+    await editorEdit(editor, entry, (current, inherited) => {
       const merged = { ...inherited, ...current };
       const restore = obj => {
         const next = { ...obj };

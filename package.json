@@ -50,9 +50,6 @@
       ]
     }
   },
-  "engines": {
-    "dsh": "^0.3.0-alpha.1"
-  },
   "scripts": {
     "start": "node src/server.js",
     "pi-routes": "node scripts/pi-routes.mjs",

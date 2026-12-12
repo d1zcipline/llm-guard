@@ -4,15 +4,16 @@
 
 ## Что это за проект
 - Node >= 22, ESM. Прокси zero-dep (node builtins); единственная зависимость — `@deepseek-ai/schemastery` для Config-схемы DSH-бандла (ADR `docs/adr-config-schema.md`).
-- Карта: `src/` — прокси и общая логика (server, mask, sse, detect, rules, vault, audit, config, overrides, probe, doctor, orca); `index.js`/`client.js`/`locale/`/`cordis.patch.yml` — DSH-бандл; `pi-extension/` — расширение Pi; `orca-plugin/` — Orca-плагин; `scripts/` — CLI (`doctor`, `canary`, `setup`, `pi-routes`, `pi-install`, `orca-install`); `test/` — тесты; `docs/` — документация; `commands/` — процедуры с критерием приёмки.
+- Карта: `src/` — прокси и общая логика (server, mask, sse, detect, rules, vault, audit, config, overrides, probe, doctor, orca, dsh-compat); `index.js`/`client.js`/`locale/`/`cordis.patch.yml` — DSH-бандл; `pi-extension/` — расширение Pi; `orca-plugin/` — Orca-плагин; `scripts/` — CLI (`doctor`, `dsh-check`, `canary`, `setup`, `pi-routes`, `pi-install`, `orca-install`); `test/` — тесты; `docs/` — документация; `commands/` — процедуры с критерием приёмки.
 - Единая точка входа для команд — `Makefile`. Запуск прокси: `make start` вручную (Rex/терминал) или DSH-плагин (`index.js`, бандл через `cordis.patch.yml`); плагин переиспользует уже запущенный экземпляр.
 - Конфиг — `config.json`. Секреты пользователя — `secretFiles` (читает только сам прокси, агент их не читает и не печатает).
 
 ## Как проверить свою работу
 - Быстрая петля: `make quick` — юнит-тесты детекта/mask/sse, < 1 с.
-- Полная проверка: `make test` — все тесты (сейчас 395), включая интеграцию с mock-upstream, regression, Pi-extension, Orca и CLI (`doctor`/`canary`/`setup`).
+- Полная проверка: `make test` — все suites, включая интеграцию с mock-upstream, regression, Pi-extension, Orca и CLI (`doctor`/`canary`/`setup`).
+- Совместимость с DSH: `make dsh-check` — манифест (нет `engines.dsh`/peerDependencies), `schemastery`, поверхности бандла, `baseURL`/account в профилях.
 - Локальная проверка поведения: `make doctor` (конфиг, verified health, маршруты DSH/Pi/Orca, drift), `make orca-status` (launchd + acp-патч) и `make canary` (маскирование/restore без ключей; mock-upstream). Живой прогон через провайдера — `commands/canary-run.md`.
-- Задача сделана, когда `make test` возвращает 0 и `make doctor` не даёт находок severity=error.
+- Задача сделана, когда `make test` возвращает 0, `make doctor` не даёт находок severity=error и `make dsh-check` не возвращает error.
 
 ## Ограничения (проверяемые)
 - Нельзя логировать значения секретов и auth-заголовки: `audit.jsonl` — только метаданные (типы/счётчики/пути/статусы), без значений и placeholder-id. `.guard-token` — runtime-credential (64 hex, 0600, в `.gitignore`, не публикуется в npm): не коммитить, не логировать, не печатать, не передавать по сети — аутентификация health только challenge-response (`x-guard-challenge` → `authProof=HMAC(token, nonce)`).

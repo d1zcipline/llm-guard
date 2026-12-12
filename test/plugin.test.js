@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -436,4 +437,36 @@ test('watchdog sends a fresh challenge on every tick', async (t) => {
   assert.ok(external.challenges.length >= 2, 'watchdog re-probes');
   assert.equal(new Set(external.challenges).size, external.challenges.length, 'every watchdog probe has a unique nonce');
   assert.equal(warns.length, 0, 'valid proofs keep the watchdog quiet');
+});
+
+// DSH applies no version gate of its own: an engines.dsh range made the next DSH release refuse the plugin, and a
+// @deepseek-ai peer dependency would pin DSH internals to this build.
+test('package.json carries no DSH version gate', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
+  assert.equal(pkg.engines?.dsh, undefined, 'engines.dsh must be removed');
+  assert.deepEqual(Object.keys(pkg.peerDependencies ?? {}).filter(name => name.startsWith('@deepseek-ai/')), []);
+});
+
+// Hermetic DSH_HOME: the report must stay valid when no profiles exist, so a machine without ~/.dsh cannot fail it.
+test('dsh-check --json reports a valid clean report without profiles', () => {
+  const env = { ...process.env, DSH_HOME: path.join(tmpDir, `${runId}-no-dsh-home`) };
+  delete env.DSH_INSTALL_DIR;
+  const out = execFileSync(process.execPath, ['scripts/dsh-check.mjs', '--json'], { cwd: packageDir, encoding: 'utf8', env });
+  const report = JSON.parse(out);
+  assert.equal(report.ok, true);
+  assert.ok(Array.isArray(report.checks) && report.checks.length > 0, 'checks is a non-empty array');
+  assert.ok(report.checks.every(check => typeof check.name === 'string' && typeof check.status === 'string'));
+  assert.deepEqual(report.profiles, []);
+});
+
+test('dsh-check finds an account baseURL nested under an insert list', () => {
+  const home = path.join(tmpDir, `${runId}-nested-account`);
+  const profile = path.join(home, 'profiles', 'p1');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), '- insert:\n    - id: llm-deepseek-account\n      config:\n        baseURL: https://api.deepseek.com\n');
+  const res = spawnSync(process.execPath, ['scripts/dsh-check.mjs', '--json'], { cwd: packageDir, encoding: 'utf8', env: { ...process.env, DSH_HOME: home } });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const report = JSON.parse(res.stdout);
+  assert.equal(report.ok, false);
+  assert.equal(report.profiles[0].accountBaseURL, true);
 });

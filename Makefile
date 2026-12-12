@@ -1,4 +1,4 @@
-.PHONY: test quick clean start start-port health doctor canary setup audit pi-on pi-off pi-status pi-install pi-uninstall orca-install orca-on orca-off orca-status orca-plugin-check orca-plugin-dev
+.PHONY: test quick clean start start-port health doctor dsh-check canary setup audit pi-on pi-off pi-status pi-install pi-uninstall orca-install orca-on orca-off orca-status orca-plugin-check orca-plugin-dev
 PORT ?= 8787
 ARGS ?=
 # Suites keep their per-run configs and mock logs in test/.tmp and do not clean up after themselves,
@@ -17,6 +17,8 @@ health:
 	curl -s http://127.0.0.1:$(PORT)/
 doctor:
 	node scripts/doctor.mjs $(ARGS)
+dsh-check:
+	node scripts/dsh-check.mjs $(ARGS)
 canary:
 	node scripts/canary.mjs
 setup:

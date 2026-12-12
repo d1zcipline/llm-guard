@@ -13,6 +13,7 @@ import { probeGuard, probeGuardWithRetry } from '../src/probe.js';
 import {
   ORCA_LABEL,
   ORCA_PROFILE,
+  accountBaseURLInPatch,
   hasOrcaPatch,
   healthState,
   launchAgentPlist,
@@ -208,7 +209,8 @@ async function status(cfg) {
       : { up: false, verified: false };
   const state = healthState(healthBody);
   const plistState = { path: opts.plist, exists: plistExists, loaded, program, stale };
-  const findings = orcaFindings({ route, profileExists: text !== null, plist: plistState, health: healthBody });
+  const accountRoutes = text && accountBaseURLInPatch(text) ? [{ route: 'dsh:' + opts.profile }] : [];
+  const findings = orcaFindings({ route, profileExists: text !== null, plist: plistState, health: healthBody, accountRoutes });
   const result = {
     port,
     state,
@@ -252,6 +254,7 @@ async function install(port) {
   const loaded = isLoaded();
   const existingPatch = readText(patchFile);
   if (existingPatch === null) fail('profile patch not found: ' + patchFile);
+  if (accountBaseURLInPatch(existingPatch)) fail('the acp profile sets baseURL on the DeepSeek Account row; remove it first: account traffic must stay direct');
   const patch = setProfilePatch(existingPatch, guardUrl(port));
   if (patch.conflict) fail(patchFile + ' already has an llm-deepseek row; merge it manually instead of appending a second one');
 

@@ -3,6 +3,9 @@
 ## Поток данных
 DSH/клиент → прокси 127.0.0.1:8787 → проверка Host/Origin (только loopback) → JSON.parse → обход строковых листьев → детект → placeholder → JSON.stringify (всегда в mask-режиме: дубликаты ключей, схлопнутые JSON.parse, не должны уйти upstream) → upstream → ответ: SSE-rewriter (holdback) / JSON-restore → клиент. Vault (карта placeholder↔значение) живёт только в памяти процесса. Health: `GET /` → `{ok:true, guard:'llm-guard', version, mode, configHash}` (без `vaultSize`); `configHash` — sha256-фингерпринт (16 hex) нормализованного конфига запущенного процесса (не секрет), по нему `make doctor` видит `config-drift`. С заголовком `x-guard-challenge` и знанием токена `.guard-token` добавляется `authProof=HMAC-SHA256(token, challenge)` (сам токен по сети не передаётся).
 
+## Слой совместимости с DSH
+Ядро (`src/server.js`, детект, vault) не импортирует DSH API. Всё взаимодействие с хостом — в `index.js` и `src/dsh-compat.js`: `tools`/`skills`/`configEditor` опциональны, их отсутствие или смена API даёт no-op с причиной (предупреждение на сервис и итоговая строка `llm-guard: dsh integration=full|degraded: ...`), а не отказ активации. `client.js` так же не обязателен для работы: без `slots`/`locale`/`configForms` страница настроек не регистрируется, прокси продолжает работать. `package.json` не задаёт `engines.dsh`/peerDependencies, поэтому новая версия DSH не отказывает бандлу. Защита при этом остаётся fail-closed: если guard не запущен, запросы к override-маршрутам падают, прямого fallback нет; DeepSeek Account никогда не проксируется.
+
 ## Маршруты
 - `POST /v1/chat/completions` → openai upstream; `POST /v1/messages` → anthropic upstream.
 - `GET /v1/models` → openai; `GET /` → публичный health (с заголовком `x-guard-challenge` и знанием токена — `authProof`).

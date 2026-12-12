@@ -3,12 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 import { loadConfig, guardTokenPath, readGuardToken } from './src/config.js';
-import { doctorFindings, configHashOf } from './src/doctor.js';
+import { doctorFindings, configHashOf, protectedState } from './src/doctor.js';
 export { doctorFindings, configHashOf } from './src/doctor.js';
-import { routeSummary, applyOverrides, removeOverrides } from './src/overrides.js';
+import { routeSummary, accountRoutes, applyOverrides, removeOverrides } from './src/overrides.js';
 import { probeGuard, probeGuardWithRetry } from './src/probe.js';
 export { routeSummary, overridePlan } from './src/overrides.js';
 import { startServer } from './src/server.js';
+import { registerSkill, registerTool, readRowConfigs, integrationNote, safeGet } from './src/dsh-compat.js';
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const ownVersion = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')).version;
@@ -71,18 +72,14 @@ export function initConfig(configPath) {
 // token null/absent -> health null (nothing can be verified); the caller resolves the token file.
 export async function guardStatus({ port, token, configs }) {
   const health = await probeGuard(port, token);
-  return { health, routes: routeSummary(configs, port) };
-}
-
-// Live provider-row configs for routeSummary; null when the profile has no config editor.
-function readRowConfigs(ctx) {
-  const editor = ctx.get('configEditor');
-  if (!editor) return null;
-  try {
-    // configuration() separates the profile's own override from inherited layers — overridePlan needs both.
-    if (typeof editor.configuration === 'function') return editor.configuration().map(c => ({ id: c.entry.options.id, config: c.entry.options.config, override: c.override }));
-    return editor.entries().map(e => ({ id: e.options.id, config: e.options.config, override: e.options.config }));
-  } catch { return null; }
+  const routes = routeSummary(configs, port);
+  return {
+    health,
+    routes,
+    account: accountRoutes(configs),
+    deepseekBaseUrl: Boolean(process.env.DEEPSEEK_BASE_URL),
+    protected: protectedState(health, routes),
+  };
 }
 
 // Plain ToolDefinition (raw JSON Schema, no dsh-tools import: the bundle stays zero-dep).
@@ -125,9 +122,9 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       }
       const port = cfg?.port ?? 8787;
       const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null });
-      const base = { configError, port, health: status.health, routes: status.routes };
+      const base = { configError, port, health: status.health, routes: status.routes, account: status.account, deepseekBaseUrl: status.deepseekBaseUrl, protected: status.protected };
       if (args.action === 'status') return base;
-      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError, configHash: cfg ? configHashOf(cfg) : null }) };
+      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError, configHash: cfg ? configHashOf(cfg) : null, accountRoutes: status.account, deepseekBaseUrl: status.deepseekBaseUrl }) };
     },
   };
 }
@@ -231,13 +228,25 @@ export async function apply(ctx, config = {}) {
     }
     return () => started.close();
   });
+  // A running guard nobody points at is not protection; activation is the one place the operator sees both facts.
+  // DEEPSEEK_BASE_URL is not an option: it also moves the Account route, so the plugin never sets or recommends it.
+  try {
+    const cfg = loadPluginConfig(resolveConfigPath(configPathOf(row)));
+    const routes = routeSummary(readRowConfigs(ctx), cfg.port);
+    if (routes.length && !routes.some(r => r.guarded)) {
+      logger.warn('llm-guard is running on 127.0.0.1:%d but no provider route points at it; API traffic is NOT masked', cfg.port);
+    }
+  } catch { /* diagnostics only: a config problem already failed activation above */ }
+  if (process.env.DEEPSEEK_BASE_URL) {
+    logger.warn('DEEPSEEK_BASE_URL is set; it also moves the DeepSeek Account route and breaks it - unset it and point only llm-deepseek at the guard');
+  }
   // Skill and tool live on the host registries when present; optional so minimal profiles keep the proxy-only plugin.
+  // Each registration is its own effect: a broken registry must not block the proxy or the other registration.
+  const degraded = [];
   ctx.effect(() => {
-    const disposers = [];
-    const skills = ctx.get('skills');
-    if (skills) {
+    try {
       const file = path.join(packageDir, 'docs', 'skill-setup.md');
-      disposers.push(skills.register({
+      const dispose = registerSkill(ctx, {
         name: 'llm-guard-setup',
         description: 'Установка, настройка и проверка llm-guard в DSH: config.json, baseURL-override маршрутов провайдеров, статус и диагностика инструментом llm_guard. Загружай при запросах про защиту LLM-трафика от утечки секретов.',
         // validateDefinition requires source at load time; register() only fills invocation/provider.
@@ -246,18 +255,31 @@ export async function apply(ctx, config = {}) {
         path: file,
         resourceBase: { kind: 'directory', path: packageDir },
         invocation: { modelInvocable: true, userInvocable: true },
-      }));
+      }, logger);
+      if (dispose.reason) degraded.push(dispose.reason);
+      return dispose;
+    } catch (e) {
+      degraded.push('skills threw');
+      logger.warn('llm-guard: skill registration failed: %s', e?.message ?? String(e));
+      return () => {};
     }
-    const tools = ctx.get('tools');
-    if (tools) {
-      disposers.push(tools.register(guardToolDefinition({
+  });
+  ctx.effect(() => {
+    try {
+      const dispose = registerTool(ctx, guardToolDefinition({
         configPath: () => configPathOf(row),
         readConfigs: () => readRowConfigs(ctx),
         tokenFile: resolveTokenFile(),
-        getEditor: () => ctx.get('configEditor'),
+        getEditor: () => safeGet(ctx, 'configEditor'),
         stateFile: path.join(packageDir, '.guard-overrides.json'),
-      })));
+      }), logger);
+      if (dispose.reason) degraded.push(dispose.reason);
+      return dispose;
+    } catch (e) {
+      degraded.push('tools threw');
+      logger.warn('llm-guard: tool registration failed: %s', e?.message ?? String(e));
+      return () => {};
     }
-    return () => { for (const d of disposers.reverse()) d(); };
   });
+  integrationNote(logger, degraded);
 }

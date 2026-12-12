@@ -8,8 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, guardTokenPath, readGuardToken, configHashOf } from '../src/config.js';
 import { probeGuardWithRetry } from '../src/probe.js';
-import { doctorFindings } from '../src/doctor.js';
-import { ORCA_LABEL, profileBaseURL } from '../src/orca.js';
+import { accountFindings, doctorFindings, protectedState } from '../src/doctor.js';
+import { ORCA_LABEL, accountBaseURLInPatch, profileBaseURL } from '../src/orca.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -109,8 +109,22 @@ function dshRoutes(port) {
   return routes;
 }
 
-// Orca keeps its DSH chat on the shared harness home; the managed `acp` patch is the route. The account route is
-// deliberately untouched and cannot be detected from here.
+// Orca keeps its DSH chat on the shared harness home; the managed `acp` patch is the route. The account row is
+// deliberately untouched, but an old or hand-edited patch may still carry a baseURL on it, so scan for that.
+function dshAccountRoutes() {
+  if (!opts.dsh) return [];
+  const routes = [];
+  let profiles;
+  try { profiles = fs.readdirSync(opts.profiles, { withFileTypes: true }); } catch { return routes; }
+  for (const entry of profiles) {
+    if (!entry.isDirectory()) continue;
+    let text;
+    try { text = fs.readFileSync(path.join(opts.profiles, entry.name, 'cordis.patch.yml'), 'utf8'); } catch { continue; }
+    if (accountBaseURLInPatch(text)) routes.push({ route: 'dsh:' + entry.name + ':account' });
+  }
+  return routes;
+}
+
 function orcaAutostartFinding(hasRoute) {
   if (!opts.dsh || !hasRoute || process.platform !== 'darwin') return null;
   const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', ORCA_LABEL + '.plist');
@@ -154,10 +168,13 @@ if (!token) {
 }
 
 const routes = [...piRoutes(), ...dshRoutes(port)];
+const accountRoutes = dshAccountRoutes();
+const deepseekBaseUrl = Boolean(process.env.DEEPSEEK_BASE_URL);
 const autostart = orcaAutostartFinding(routes.some(route => route.route === 'dsh:acp' && route.guarded));
 if (unverified) {
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
   findings.push({ severity: 'warn', code: 'unverified', message: 'guard answers but ' + opts.token + ' is not readable, so this check cannot verify it', remedy: 'restart the guard to recreate the token file, or pass --token <file>' });
+  findings.push(...accountFindings({ accountRoutes, deepseekBaseUrl }));
 } else {
   findings.push(...doctorFindings({
     health,
@@ -165,6 +182,8 @@ if (unverified) {
     routes,
     configError,
     configHash: cfg ? configHashOf(cfg) : null,
+    accountRoutes,
+    deepseekBaseUrl,
   }));
 }
 if (autostart) findings.push(autostart);
@@ -175,6 +194,9 @@ const summary = {
   port,
   health: unverified ? { guard: 'unverified' } : health,
   routes,
+  accountRoutes,
+  deepseekBaseUrl,
+  protected: protectedState(health, routes),
   findings,
 };
 const hasError = findings.some(f => f.severity === 'error');
@@ -186,6 +208,8 @@ if (opts.json) {
   lines.push('  guard: ' + (unverified ? 'up unverified' : health?.guard ? 'up verified mode=' + health.mode + ' version=' + health.version : health?.foreign ? 'up foreign (' + health.foreign + ')' : 'not running'));
   if (!routes.length) lines.push('  routes: none point at the guard');
   for (const route of routes) lines.push('  route: ' + route.route + ' ' + (route.guarded ? 'guarded' : 'direct') + ' ' + (route.baseURL ?? ''));
+  lines.push('  account: ' + (accountRoutes.length || deepseekBaseUrl ? 'OVERRIDE - account traffic must go direct' : 'direct (not proxied)'));
+  lines.push('  protected: ' + (summary.protected ? 'yes' : 'no'));
   if (!findings.length) lines.push('  findings: none');
   for (const finding of findings) {
     lines.push('  [' + finding.severity + '] ' + finding.code + ': ' + finding.message);

@@ -61,6 +61,28 @@ function markerRange(lines) {
   return start !== -1 && end > start ? { start, end } : null;
 }
 
+const ROW_ID_RE = /^(\s*)-\s+id:\s*['"]?([^'"\s#]+)['"]?/;
+
+// The Account row must stay direct. A baseURL on it (from an older profile or a manual edit) breaks its auth flow,
+// so install must refuse instead of appending a second route next to it. A row at the same or a shallower indent
+// ends the block, and only the row's own config level counts: a nested providers map may itself carry baseURL.
+export function accountBaseURLInPatch(text) {
+  const lines = String(text ?? '').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const row = ROW_ID_RE.exec(lines[i]);
+    if (!row || !/account/i.test(row[2])) continue;
+    const indent = row[1].length;
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = ROW_ID_RE.exec(lines[j]);
+      if (next && next[1].length <= indent) break;
+      const base = /^(\s*)baseURL\s*:/.exec(lines[j]);
+      // config sits two spaces under the row and its fields four: anything deeper belongs to a nested map.
+      if (base && base[1].length > indent && base[1].length <= indent + 6) return true;
+    }
+  }
+  return false;
+}
+
 function meaningful(lines) {
   return lines.some(line => {
     const text = line.trim();
@@ -98,6 +120,7 @@ export function profileBaseURL(text) {
 // conflict: appending a second row would make the effective baseURL depend on loader order.
 export function setProfilePatch(text, baseURL) {
   const source = String(text ?? '');
+  if (accountBaseURLInPatch(source)) return { conflict: true, accountConflict: true, text: source };
   const lines = source.split('\n');
   const range = markerRange(lines);
   if (range) {
@@ -148,8 +171,16 @@ export function orcaCoverage(route) {
 
 // The status bar must not guess: each finding names the one thing a person can act on. `enabled` is the plugin's
 // wish; the CLI only reports what is true right now, so it stays useful when the plugin is not installed.
-export function orcaFindings({ route, profileExists = true, plist = null, health = null } = {}) {
+export function orcaFindings({ route, profileExists = true, plist = null, health = null, accountRoutes = [] } = {}) {
   const findings = [];
+  if (accountRoutes.length) {
+    findings.push({
+      code: 'account-guard-override',
+      severity: 'error',
+      message: 'the DeepSeek Account route has a baseURL override: ' + accountRoutes.map(r => r.route).join(', ') + '; account traffic must go direct',
+      remedy: 'remove baseURL from the DeepSeek Account row (it is not guarded)',
+    });
+  }
   const state = healthState(health);
   if (!profileExists) {
     findings.push({ code: 'profile-missing', severity: 'error', message: 'DSH profile acp was not found; run Orca once first' });

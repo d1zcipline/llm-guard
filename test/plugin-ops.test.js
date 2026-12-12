@@ -6,7 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition, Config, configPathOf } from '../index.js';
-import { overridePlan, applyOverrides, removeOverrides } from '../src/overrides.js';
+import { overridePlan, accountRoutes, isAccountRoute, applyOverrides, removeOverrides } from '../src/overrides.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageDir = path.join(here, '..');
@@ -317,6 +317,25 @@ test('overridePlan skips named routes and refuses mixed hosts inside one protoco
   assert.equal(plan.filter(p => !p.skip).length, 0, 'no provider may be routed through a shared upstream');
 });
 
+test('overridePlan always skips the DeepSeek Account route, even when requested', () => {
+  const rows = [{ id: 'llm-deepseek-account', config: { baseURL: 'https://api.deepseek.com' }, override: {} }];
+  const skip = { route: 'llm-deepseek-account', skip: 'account route is never proxied' };
+  assert.deepEqual(overridePlan(rows, PORT), [skip]);
+  assert.deepEqual(overridePlan(rows, PORT, ['llm-deepseek-account']), [skip]);
+});
+
+test('accountRoutes finds only Account rows with a non-empty baseURL', () => {
+  const routes = accountRoutes([
+    { id: 'llm-deepseek-account', config: { baseURL: 'https://account.deepseek.com' } },
+    { id: 'deepseek-account', config: { baseURL: '' } },
+    { id: 'llm-deepseek', config: { baseURL: ROOT } },
+  ]);
+  assert.deepEqual(routes, [{ route: 'llm-deepseek-account', baseURL: 'https://account.deepseek.com' }]);
+  assert.equal(isAccountRoute('llm-deepseek-account'), true);
+  assert.equal(isAccountRoute('llm-deepseek'), false);
+  assert.deepEqual(accountRoutes(null), []);
+});
+
 test('applyOverrides keeps the original previous across a guard port change', async () => {
   const rows = { 'llm-deepseek': { config: { baseURL: 'https://api.deepseek.com' }, override: { baseURL: 'https://api.deepseek.com' } } };
   const editor = mockEditor(rows);
@@ -347,6 +366,18 @@ test('applyOverrides preserves unrelated fields, saves state, and is idempotent'
   const again = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
   assert.deepEqual(again.applied, []);
   assert.equal(again.skipped.length, 5);
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('applyOverrides finds entries in a configuration()-only editor', async () => {
+  const rows = overrideRows();
+  const editor = mockEditor(rows);
+  // Older DSH builds expose configuration() without entries(); the adapter must still find the row.
+  delete editor.entries;
+  const stateFile = path.join(tmpDir, `${runId}-ov-config-only.json`);
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-deepseek', 'llm-pi-ai:gw', 'llm-pi-ai:anth']);
+  assert.equal(rows['llm-deepseek'].config.baseURL, ROOT);
   fs.rmSync(stateFile, { force: true });
 });
 

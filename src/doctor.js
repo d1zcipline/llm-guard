@@ -5,7 +5,8 @@ export { configHashOf };
 // One diagnosis shared by the agent tool, the CLI and the UI; pure so every case is testable without DSH.
 // health: probeGuard result (null = nothing answers, {foreign} = unauthenticated, {guard,mode,version} = verified).
 // configHash: configHashOf(the file on disk) — differs from health.configHash when the file was edited after start.
-export function doctorFindings({ health, cfg, routes, configError, configHash }) {
+// accountRoutes/deepseekBaseUrl are the DeepSeek Account hazards: it must stay direct, so any override is an error.
+export function doctorFindings({ health, cfg, routes, configError, configHash, accountRoutes = [], deepseekBaseUrl = false }) {
   const findings = [];
   const guarded = (routes ?? []).filter(r => r.guarded);
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
@@ -23,5 +24,33 @@ export function doctorFindings({ health, cfg, routes, configError, configHash })
       findings.push({ severity: 'warn', code: 'config-drift', message: 'config.json changed after the guard started; the running proxy still uses the previous settings', remedy: 'restart the proxy to apply (Pi: /guard restart; DSH: toggle the plugin or make start); the vault is cleared' });
     }
   }
+  findings.push(...accountFindings({ accountRoutes, deepseekBaseUrl }));
   return findings;
+}
+
+// Account hazards are independent of guard health: they must surface even when the guard cannot be verified.
+export function accountFindings({ accountRoutes = [], deepseekBaseUrl = false } = {}) {
+  const findings = [];
+  if (accountRoutes.length) {
+    findings.push({
+      severity: 'error',
+      code: 'account-guard-override',
+      message: 'the DeepSeek Account route has a baseURL override: ' + accountRoutes.map(r => r.route).join(', ') + '; account traffic must go direct',
+      remedy: 'remove baseURL from the DeepSeek Account row (it is not guarded)',
+    });
+  }
+  if (deepseekBaseUrl) {
+    findings.push({
+      severity: 'error',
+      code: 'account-env-override',
+      message: 'DEEPSEEK_BASE_URL is set; it moves both the API and the Account route and breaks DeepSeek Account',
+      remedy: 'unset DEEPSEEK_BASE_URL; point only the llm-deepseek API row at the guard',
+    });
+  }
+  return findings;
+}
+
+// The one state worth calling "protected": a verified mask-mode guard behind at least one provider route.
+export function protectedState(health, routes) {
+  return health?.guard === true && health.mode === 'mask' && (routes ?? []).some(r => r.guarded);
 }

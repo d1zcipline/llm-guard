@@ -143,15 +143,31 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'configForms'],
       apply(ctx) {
-        ctx.effect(() => ctx.locale.register('llmGuard', { en, ru }), 'llm-guard: dictionaries');
-        const t = ctx.locale.bind('llmGuard');
-        const form = ctx.configForms.get('llm-guard');
-        ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
+        // Minimal profiles may expose none of the UI services; the module must still load and leave them alone.
+        if (!ctx.slots || !ctx.locale || !ctx.configForms) return;
+        // A host that rejects an effect must not take the whole settings page down with it.
+        const runEffect = (body, label) => {
+          try {
+            ctx.effect(() => {
+              try { return body(); } catch { return undefined; }
+            }, label);
+          } catch { /* effect unsupported in this profile */ }
+        };
+        runEffect(() => ctx.locale.register('llmGuard', { en, ru }), 'llm-guard: dictionaries');
+        let t;
+        let form;
+        try {
+          t = ctx.locale.bind('llmGuard');
+          form = ctx.configForms.get('llm-guard');
+        } catch { return; }
+        // Without a row config form the page cannot render its fields; leave the profile untouched.
+        if (!form) return;
+        runEffect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'llm-guard', order: 60, label: () => t('title'), locale: 'llmGuard',
         }, props => h(GuardPage, { ...props, form, t }))), 'llm-guard: settings page');
         // The Plugins row page claims settings.section only via module attribution; the keyed row-config slot
         // is the documented way to put this page on the llm-guard row (key = <package>#<row id>).
-        ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+        runEffect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config', key: 'llm-guard#llm-guard',
         }, props => props.view === 'summary' ? h('span', null, t('intro')) : h(GuardPage, { form, t, embedded: true }))), 'llm-guard: row config page');
       },

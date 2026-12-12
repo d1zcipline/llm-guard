@@ -10,12 +10,13 @@ Node ≥ 22, из каталога пакета. Полный справочни
    - OpenAI-совместимый (api `openai-completions`) → `http://127.0.0.1:8787/v1`
    На странице плагина те же URL лежат на кнопках «Скопировать».
 4. `make doctor` (диагноз), `make canary` (маскирование без ключей).
+5. После обновления DSH: `make dsh-check` (совместимость бандла и профилей), затем `make doctor`. Обновление может сбросить Base URL в профиле — верните его или выполните `llm_guard action=apply-overrides`. DeepSeek Account идёт напрямую и не маскируется; `DEEPSEEK_BASE_URL` **запрещён** — он двигает и account-маршрут.
 
 Выключение: сначала снимите override (агент: `llm_guard` `action=remove-overrides`, либо верните Base URL), потом гасите плагин — иначе запросы падают (fail-closed).
 
 ## Orca (DSH-чат)
 1. `make setup` — тот же `config.json`.
-2. `make orca-install` — launchd-джоба `dev.llm-guard.proxy` (guard поднимается при логине, `KeepAlive` после падения) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, который меняет `baseURL` только строки `llm-deepseek` (DeepSeek API). `DEEPSEEK_BASE_URL` намеренно не используется: он двигает и account-маршрут, ломая DeepSeek Account.
+2. `make orca-install` — launchd-джоба `dev.llm-guard.proxy` (guard поднимается при логине, `KeepAlive` после падения) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, который меняет `baseURL` только строки `llm-deepseek` (DeepSeek API). `DEEPSEEK_BASE_URL` намеренно не используется и **запрещён**: он двигает и account-маршрут, ломая DeepSeek Account.
 3. Открыть **новую** сессию (открытые патч не перечитывают) и выбрать модель **DeepSeek API** (`deepseek-official`). Managed-блок задаёт статический каталог V4.1 Flash / V4 Pro / V4 Flash: при локальном `baseURL` DSH не запрашивает официальный listing, поэтому без списка в пикере остаётся только `deepseek-v4-flash`. Модели **DeepSeek Account** идут напрямую и не маскируются.
 4. `make orca-status` — plist загружен, `acp`-патч указывает на guard, health verified; `make doctor` покажет `dsh:acp guarded`.
 5. Опционально: `make orca-plugin-dev` — Orca-плагин со статус-баром и панелью покрытия; тумблер в Settings → Plugins → llm-guard делает шаги 2–3 без терминала. Плагин защищает и запуск Claude/Codex (`agent.launch.before`), но не трогает WSL/SSH и не покрывает DeepSeek Account.

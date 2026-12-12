@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ORCA_LABEL,
+  accountBaseURLInPatch,
   hasOrcaPatch,
   healthState,
   launchAgentPlist,
@@ -76,6 +77,32 @@ test('removeProfilePatch removes only the managed block and restores a valid emp
   assert.equal(hasOrcaPatch(off.text), false);
   assert.match(off.text, /# comments\n\[\]\n/);
   assert.equal(removeProfilePatch(off.text).removed, false);
+});
+
+test('accountBaseURLInPatch flags only an Account row that owns a baseURL', () => {
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek\n  config:\n    baseURL: https://api.deepseek.com\n'), false);
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n'), true);
+  assert.equal(accountBaseURLInPatch('- id: "llm-deepseek-account"\n  config:\n    baseURL: https://api.deepseek.com\n'), true);
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek-account\n  config:\n    enabled: true\n'), false);
+  // The next row at the same indent ends the block: its baseURL is not the Account row's.
+  assert.equal(accountBaseURLInPatch('- id: deepseek-account\n  config:\n    enabled: true\n- id: llm-deepseek\n  config:\n    baseURL: http://127.0.0.1:8787\n'), false);
+  // A deeper - id: line is a model row, not a route boundary.
+  assert.equal(accountBaseURLInPatch('- id: deepseek-account\n  config:\n    models:\n      - id: m\n    baseURL: https://account.deepseek.com\n'), true);
+  // A nested map may carry its own baseURL; it is not the Account row's config value.
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek-account\n  config:\n    providers:\n      gw:\n        baseURL: https://gw.example\n'), false);
+  assert.equal(accountBaseURLInPatch(shipped), false);
+});
+
+test('setProfilePatch refuses to duplicate a foreign Account row with a baseURL', () => {
+  const source = '# keep\n- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n';
+  const out = setProfilePatch(source, 'http://127.0.0.1:8787');
+  assert.deepEqual(out, { conflict: true, accountConflict: true, text: source });
+  const managed = setProfilePatch(shipped, 'http://127.0.0.1:8787').text;
+  assert.equal(setProfilePatch(managed + source, 'http://127.0.0.1:8788').accountConflict, true);
+});
+
+test('the managed profile block never mentions the account route', () => {
+  assert.doesNotMatch(setProfilePatch(shipped, 'http://127.0.0.1:8787').text, /account/i);
 });
 
 test('removeProfilePatch leaves a pre-existing entry intact', () => {
@@ -159,6 +186,19 @@ test('orcaFindings treats a direct route as a warning, not a verified guard', ()
   assert.ok(!codes.includes('account-uncovered'), 'nothing is guarded, so do not imply partial coverage');
 });
 
+test('orcaFindings reports an Account baseURL override as an error', () => {
+  const findings = orcaFindings({
+    route: { route: 'dsh:acp', guarded: true, baseURL: 'http://127.0.0.1:8787' },
+    accountRoutes: [{ route: 'dsh:acp' }],
+    plist: { exists: true, loaded: true, stale: false },
+    health: { up: true, verified: true, mode: 'mask' },
+  });
+  const finding = findings.find(item => item.code === 'account-guard-override');
+  assert.equal(finding.severity, 'error');
+  assert.match(finding.message, /account traffic must go direct/);
+  assert.equal(finding.remedy, 'remove baseURL from the DeepSeek Account row (it is not guarded)');
+});
+
 test('readAuditTail returns request metadata only, newest first', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-guard-audit-'));
   const file = path.join(dir, 'audit.jsonl');
@@ -219,6 +259,76 @@ test('orca-install status --json reports route, coverage, audit and findings', (
     assert.equal(out.audit.recent[0].detections, 1);
     assert.ok(out.findings.some(finding => finding.code === 'route-unmanaged'));
     assert.equal(JSON.stringify(out).includes('AKIA'), false, 'no secret values in status');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('orca-install status reports an Account baseURL override', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-guard-orca-account-'));
+  const profile = path.join(dir, 'profiles', 'acp');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), [
+    '- id: llm-deepseek',
+    '  config:',
+    '    baseURL: http://127.0.0.1:8799',
+    '- id: llm-deepseek-account',
+    '  config:',
+    '    baseURL: https://api.deepseek.com',
+    '',
+  ].join('\n'));
+  const config = path.join(dir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    port: 8799,
+    mode: 'mask',
+    auditFile: path.join(dir, 'audit.jsonl'),
+    upstreams: { anthropic: { baseURL: 'https://api.anthropic.com' }, openai: { baseURL: 'https://api.openai.com/v1' } },
+  }));
+  try {
+    const result = spawnSync(process.execPath, [
+      path.resolve('scripts/orca-install.mjs'),
+      'status', '--json',
+      '--config', config,
+      '--dsh-home', dir,
+      '--plist', path.join(dir, 'missing.plist'),
+    ], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    const finding = out.findings.find(item => item.code === 'account-guard-override');
+    assert.equal(finding.severity, 'error');
+    assert.match(finding.message, /account traffic must go direct/);
+    assert.equal(finding.remedy, 'remove baseURL from the DeepSeek Account row (it is not guarded)');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('orca-install refuses to install while the Account row has a baseURL', { skip: process.platform !== 'darwin' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-guard-orca-account-install-'));
+  const profile = path.join(dir, 'profiles', 'acp');
+  fs.mkdirSync(profile, { recursive: true });
+  const patchFile = path.join(profile, 'cordis.patch.yml');
+  const source = '- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n';
+  fs.writeFileSync(patchFile, source);
+  const config = path.join(dir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({
+    port: 8799,
+    mode: 'mask',
+    auditFile: path.join(dir, 'audit.jsonl'),
+    upstreams: { anthropic: { baseURL: 'https://api.anthropic.com' }, openai: { baseURL: 'https://api.openai.com/v1' } },
+  }));
+  try {
+    const result = spawnSync(process.execPath, [
+      path.resolve('scripts/orca-install.mjs'),
+      'install',
+      '--config', config,
+      '--dsh-home', dir,
+      '--plist', path.join(dir, 'agent.plist'),
+    ], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /the acp profile sets baseURL on the DeepSeek Account row; remove it first: account traffic must stay direct/);
+    assert.equal(fs.readFileSync(patchFile, 'utf8'), source, 'the profile is left untouched');
+    assert.equal(fs.existsSync(path.join(dir, 'agent.plist')), false, 'no launchd job is written');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
