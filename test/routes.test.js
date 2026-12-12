@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { startServer } from '../src/server.js';
 import { normalizeConfig } from '../src/config.js';
+import { assertMode } from './support/platform.js';
 
 // Named upstreams: /r/<name>/... must select the configured provider, never the protocol default.
 const HOST = '127.0.0.1';
@@ -221,7 +222,7 @@ test('encoded separators stay rejected under a route prefix', async () => {
 });
 
 
-test('pi-routes helper applies routes and restores direct endpoints', () => {
+test('pi-routes helper applies routes and restores direct endpoints', (t) => {
   const dir = fs.mkdtempSync(path.join(tmpDir, 'pi-routes-'));
   const models = path.join(dir, 'models.json');
   const state = path.join(dir, 'state.json');
@@ -234,7 +235,7 @@ test('pi-routes helper applies routes and restores direct endpoints', () => {
   assert.equal(applied.status, 0, applied.stderr);
   const proxied = JSON.parse(fs.readFileSync(models, 'utf8'));
   assert.equal(proxied.providers.deepseek.baseUrl, 'http://127.0.0.1:8787/r/deepseek/v1');
-  assert.equal(fs.statSync(models + '.guard-backup').mode & 0o777, 0o600, 'backup is not world-readable');
+  assertMode(t, models + '.guard-backup', 0o600, 'backup is not world-readable');
   assert.ok(fs.existsSync(state));
   const off = run('off');
   assert.equal(off.status, 0, off.stderr);

@@ -138,7 +138,10 @@ test('launchAgentPlist starts node with the server and survives restarts', () =>
   const plist = launchAgentPlist({ nodePath: '/opt/node', repoRoot: '/repo & more', logPath: '/tmp/guard.log' });
   assert.match(plist, new RegExp('<string>' + ORCA_LABEL + '</string>'));
   assert.match(plist, /<string>\/opt\/node<\/string>/);
-  assert.match(plist, new RegExp('<string>' + path.join('/repo & more', 'src', 'server.js').replace(/&/g, '&amp;') + '</string>'));
+  // Compare the whole element instead of a RegExp over a path: a Windows path is full of
+  // backslash escapes, and `\\s`/`\\r` silently change what the pattern means.
+  const serverEntry = path.join('/repo & more', 'src', 'server.js').replace(/&/g, '&amp;');
+  assert.ok(plist.includes('<string>' + serverEntry + '</string>'), 'plist points at src/server.js');
   assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
   assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
   assert.match(plist, /repo &amp; more/);

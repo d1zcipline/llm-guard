@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { startServer } from '../src/server.js';
 import { normalizeConfig } from '../src/config.js';
 import { Audit } from '../src/audit.js';
+import { assertMode } from './support/platform.js';
 
 // Round-3 regressions for the server/config/audit scope. Canary values are fabricated.
 const HOST = '127.0.0.1';
@@ -119,18 +120,18 @@ test('R2-SRV-02: percent-encoded separators are rejected before routing, /v1/fil
   } finally { await stop(proxy, mock); }
 });
 
-test('R2-SRV-03: Audit enforces 0600 on a pre-existing file and on the rotated copy', () => {
+test('R2-SRV-03: Audit enforces 0600 on a pre-existing file and on the rotated copy', (t) => {
   const legacy = auditFile();
   fs.writeFileSync(legacy, '{"old":1}\n');
   fs.chmodSync(legacy, 0o644);
   new Audit(legacy).log({ probe: 1 });
-  assert.equal(fs.statSync(legacy).mode & 0o777, 0o600, 'pre-existing 0644 audit becomes 0600 at startup');
+  assertMode(t, legacy, 0o600, 'pre-existing 0644 audit becomes 0600 at startup');
   const rot = auditFile();
   fs.writeFileSync(rot, '{"old":1}\n');
   fs.chmodSync(rot, 0o644);
   new Audit(rot, { maxByBytes: 60 }).log({ pad: 'x'.repeat(80) });
-  assert.equal(fs.statSync(rot).mode & 0o777, 0o600, 'fresh audit file is 0600');
-  assert.equal(fs.statSync(rot + '.1').mode & 0o777, 0o600, 'rotated copy keeps 0600');
+  assertMode(t, rot, 0o600, 'fresh audit file is 0600');
+  assertMode(t, rot + '.1', 0o600, 'rotated copy keeps 0600');
 });
 
 test('R2-SRV-04: audit records only the upstream origin, never the baseURL path', async () => {

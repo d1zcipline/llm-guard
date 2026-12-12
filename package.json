@@ -53,6 +53,9 @@
   "scripts": {
     "start": "node src/server.js",
     "pi-routes": "node scripts/pi-routes.mjs",
-    "test": "node --test test/ pi-extension/test/"
+    "test": "node scripts/test.mjs",
+    "test:all": "node scripts/test.mjs --all",
+    "test:strict": "node scripts/test.mjs --strict",
+    "test:quick": "node --test test/detect.test.js test/mask.test.js test/sse.test.js"
   }
 }

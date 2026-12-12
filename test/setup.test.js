@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
+import { assertMode } from './support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -26,11 +27,11 @@ function runSetup(args) {
   return spawnSync(process.execPath, [setupScript, ...args], { encoding: 'utf8', input: '', env: { ...process.env, PI_CODING_AGENT_DIR: tmpPath('agent') } });
 }
 
-test('setup writes a validated config from flags', () => {
+test('setup writes a validated config from flags', (t) => {
   const target = tmpPath('fresh.json');
   const res = runSetup(['--yes', '--config', target, '--port', '8799', '--mode', 'audit', '--openai', 'https://api.example.com/v1', '--anthropic', 'https://api.example.com']);
   assert.equal(res.status, 0, res.stderr);
-  assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  assertMode(t, target, 0o600);
 
   const cfg = loadConfig(target);
   assert.equal(cfg.port, 8799);
@@ -51,7 +52,7 @@ test('setup refuses to replace an existing config without --force', () => {
   assert.equal(fs.readFileSync(target, 'utf8'), before);
 });
 
-test('setup --force keeps a 0600 backup and preserves settings it was not asked to change', () => {
+test('setup --force keeps a 0600 backup and preserves settings it was not asked to change', (t) => {
   const target = tmpPath('backup.json');
   const secret = tmpPath('secrets.env');
   fs.writeFileSync(secret, 'CANARY=keepme12345\n', { mode: 0o600 });
@@ -68,7 +69,7 @@ test('setup --force keeps a 0600 backup and preserves settings it was not asked 
   assert.equal(backups.length >= 1, true);
   const backup = path.join(path.dirname(target), backups[0]);
   created.push(backup);
-  assert.equal(fs.statSync(backup).mode & 0o777, 0o600);
+  assertMode(t, backup, 0o600);
 });
 
 test('setup rejects an invalid upstream and leaves the previous file untouched', () => {

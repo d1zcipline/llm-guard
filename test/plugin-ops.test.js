@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition, Config, configPathOf } from '../index.js';
 import { overridePlan, accountRoutes, isAccountRoute, applyOverrides, removeOverrides } from '../src/overrides.js';
+import { assertMode } from './support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageDir = path.join(here, '..');
@@ -49,13 +50,13 @@ function writeOpsConfig(name, port, extra = {}) {
   return file;
 }
 
-test('initConfig creates the config from the example with 0600', () => {
+test('initConfig creates the config from the example with 0600', (t) => {
   const target = path.join(tmpDir, `${runId}-init.json`);
   const res = initConfig(target);
   assert.equal(res.created, true);
   assert.equal(res.path, target);
   assert.equal(fs.readFileSync(target, 'utf8'), fs.readFileSync(path.join(packageDir, 'config.example.json'), 'utf8'));
-  assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  assertMode(t, target, 0o600);
   fs.rmSync(target, { force: true });
 });
 
@@ -349,7 +350,7 @@ test('applyOverrides keeps the original previous across a guard port change', as
   fs.rmSync(stateFile, { force: true });
 });
 
-test('applyOverrides preserves unrelated fields, saves state, and is idempotent', async () => {
+test('applyOverrides preserves unrelated fields, saves state, and is idempotent', async (t) => {
   const rows = overrideRows();
   const editor = mockEditor(rows);
   const stateFile = path.join(tmpDir, `${runId}-ov-state.json`);
@@ -359,7 +360,7 @@ test('applyOverrides preserves unrelated fields, saves state, and is idempotent'
   assert.equal(rows['llm-deepseek'].config.apiKeyEnv, 'DEEPSEEK_API_KEY');
   assert.equal(rows['llm-pi-ai'].config.providers.gw.baseURL, `${ROOT}/v1`);
   assert.deepEqual(rows['llm-pi-ai'].config.providers.gw.models, [{ id: 'm' }]);
-  assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600, 'override state is not world-readable');
+  assertMode(t, stateFile, 0o600, 'override state is not world-readable');
   const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   assert.equal(state['llm-deepseek'].previous, 'https://api.deepseek.com');
   assert.equal(state['llm-pi-ai:gw'].own, true);

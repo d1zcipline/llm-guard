@@ -7,11 +7,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { assertMode, canSymlink, gate, isWindows } from '../../test/support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..', '..');
 const installer = path.join(repoRoot, 'scripts', 'pi-install.mjs');
 const extensionSource = path.join(repoRoot, 'pi-extension');
+
+// Pi itself is not required: the installer is driven against temp dirs with a stand-in `pi`.
+// What a stock Windows host cannot provide is a symlink without Developer Mode/elevation and a
+// `#!/bin/sh` stand-in for the CLI, so only those cases are gated (with a printed reason).
+const noSymlink = canSymlink() ? null : 'creating a symlink needs Developer Mode or an elevated shell on Windows';
+const noPosixShell = isWindows ? 'the --package tests drive a `#!/bin/sh` stand-in for the pi CLI' : null;
 
 const tmpDirs = [];
 function tmpDir(prefix) {
@@ -57,7 +64,7 @@ function fakePi(dir) {
   return file;
 }
 
-test('install links the extension and generates a config without a pinned port', () => {
+test('install links the extension and generates a config without a pinned port', gate(noSymlink), (t) => {
   const sb = sandbox();
   const res = install(sb);
   assert.equal(res.status, 0, res.stderr);
@@ -69,11 +76,11 @@ test('install links the extension and generates a config without a pinned port',
   const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   assert.equal(config.dir, fs.realpathSync(sb.source));
   assert.equal('port' in config, false, 'the port must come from the guard config, not be pinned here');
-  assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
+  assertMode(t, configPath, 0o600);
   assert.match(res.stdout, /make pi-on/);
 });
 
-test('install is idempotent and reports the existing link', () => {
+test('install is idempotent and reports the existing link', gate(noSymlink), () => {
   const sb = sandbox();
   assert.equal(install(sb).status, 0);
   const second = install(sb);
@@ -94,7 +101,7 @@ test('install refuses to replace a real directory and leaves it intact', () => {
   assert.equal(fs.readFileSync(path.join(sb.target, 'index.ts'), 'utf8'), '// somebody else\'s extension\n');
 });
 
-test('install refuses to move an existing link that points somewhere else', () => {
+test('install refuses to move an existing link that points somewhere else', gate(noSymlink), () => {
   const sb = sandbox();
   const elsewhere = tmpDir('llm-guard-install-other-');
   fs.mkdirSync(path.dirname(sb.target), { recursive: true });
@@ -115,7 +122,7 @@ test('--dry-run writes nothing', () => {
   assert.equal(fs.existsSync(path.join(sb.source, 'config.json')), false);
 });
 
-test('--uninstall removes only the symlink and leaves models.json alone', () => {
+test('--uninstall removes only the symlink and leaves models.json alone', gate(noSymlink), () => {
   const sb = sandbox();
   assert.equal(install(sb).status, 0);
   const before = fs.readFileSync(sb.models, 'utf8');
@@ -126,7 +133,7 @@ test('--uninstall removes only the symlink and leaves models.json alone', () => 
   assert.equal(fs.readFileSync(sb.models, 'utf8'), before);
 });
 
-test('--package installs through `pi install <repo>` instead of a symlink', () => {
+test('--package installs through `pi install <repo>` instead of a symlink', gate(noPosixShell), () => {
   const sb = sandbox();
   const bin = fakePi(sb.root);
   const argsFile = path.join(sb.root, 'pi-args');
@@ -139,7 +146,7 @@ test('--package installs through `pi install <repo>` instead of a symlink', () =
   assert.match(res.stdout, /installed as a Pi package/);
 });
 
-test('--package --uninstall removes the package through `pi remove <repo>`', () => {
+test('--package --uninstall removes the package through `pi remove <repo>`', gate(noPosixShell), () => {
   const sb = sandbox();
   const bin = fakePi(sb.root);
   const argsFile = path.join(sb.root, 'pi-args');
@@ -156,7 +163,7 @@ test('--package fails clearly when the pi binary is missing', () => {
   assert.match(res.stderr, /pi binary not found/);
 });
 
-test('symlink install warns when the same repo is already a Pi package', () => {
+test('symlink install warns when the same repo is already a Pi package', gate(noSymlink), () => {
   const sb = sandbox();
   const settings = path.join(sb.agent, 'settings.json');
   fs.writeFileSync(settings, JSON.stringify({ packages: [path.resolve(sb.source, '..')] }));
@@ -165,7 +172,7 @@ test('symlink install warns when the same repo is already a Pi package', () => {
   assert.match(res.stderr, /already configured as a Pi package/);
 });
 
-test('--package warns when a symlink install is still present', () => {
+test('--package warns when a symlink install is still present', gate(noSymlink || noPosixShell), () => {
   const sb = sandbox();
   assert.equal(install(sb).status, 0);
   const bin = fakePi(sb.root);

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
 import { loadConfig, normalizeConfig } from '../src/config.js';
 import { Audit } from '../src/audit.js';
+import { assertMode } from './support/platform.js';
 
 const HOST = '127.0.0.1';
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -319,13 +320,13 @@ test('S-10: oversized Content-Length is rejected 413 without reading the body', 
   try { assert.equal(status, 413); } finally { await stop(proxy, mock); }
 });
 
-test('S-11: audit rotates and creates 0600 files', () => {
+test('S-11: audit rotates and creates 0600 files', (t) => {
   const file = auditFile();
   const a = new Audit(file, { maxByBytes: 120 });
   a.log({ dir: 'req', pad: 'x'.repeat(80) });
   a.log({ dir: 'req', pad: 'y'.repeat(80) });
   assert.ok(fs.existsSync(file + '.1'));
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assertMode(t, file, 0o600);
 });
 
 test('R-8: non-2xx JSON error restores quote secret with JSON escaping', async () => {
