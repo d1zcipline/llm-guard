@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startServer } from '../src/server.js';
 import { guardTokenPath, readGuardToken, guardAuthProof, projectRoot } from '../src/config.js';
+import { assertMode } from './support/platform.js';
 
 // Round-4 A2: the guard token authenticates this instance to its DSH plugin via a challenge-response proof.
 const HOST = '127.0.0.1';
@@ -42,7 +43,7 @@ async function stop(proxy, mock) {
 }
 const health = (port, headers) => fetch('http://' + HOST + ':' + port + '/', headers ? { headers } : undefined);
 
-test('A2: .guard-token is generated as 64 hex chars, mode 0600; helpers read it and compute the proof', async () => {
+test('A2: .guard-token is generated as 64 hex chars, mode 0600; helpers read it and compute the proof', async (t) => {
   const mock = await startMock((req, res) => { res.end('{}'); });
   const file = tokenFile();
   const proxy = await startServer(cfgFor(mock), { tokenFile: file });
@@ -50,7 +51,7 @@ test('A2: .guard-token is generated as 64 hex chars, mode 0600; helpers read it 
     assert.ok(fs.existsSync(file), 'token file is created at startup');
     const token = fs.readFileSync(file, 'utf8').trim();
     assert.match(token, TOKEN_RE);
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'token file is 0600');
+    assertMode(t, file, 0o600, 'token file is 0600');
     assert.equal(readGuardToken(file), token, 'readGuardToken returns the file token');
     assert.equal(readGuardToken(path.join(tmpDir, 'no-such-token-' + process.pid)), null, 'missing file reads as null');
     assert.equal(guardTokenPath, path.join(projectRoot, '.guard-token'));
@@ -75,7 +76,7 @@ test('A2: a restart reuses the existing token instead of regenerating it', async
   } finally { await stop(second, mock); }
 });
 
-test('A2: a token file created by a parallel start (EEXIST) is used as-is', async () => {
+test('A2: a token file created by a parallel start (EEXIST) is used as-is', async (t) => {
   const mock = await startMock((req, res) => { res.end('{}'); });
   const file = tokenFile();
   const preexisting = 'a'.repeat(64);
@@ -83,7 +84,7 @@ test('A2: a token file created by a parallel start (EEXIST) is used as-is', asyn
   fs.chmodSync(file, 0o644); // hand-made/restored file with loose permissions
   const proxy = await startServer(cfgFor(mock), { tokenFile: file });
   try {
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'a pre-created 0644 token file is tightened to 0600');
+    assertMode(t, file, 0o600, 'a pre-created 0644 token file is tightened to 0600');
     assert.equal(fs.readFileSync(file, 'utf8').trim(), preexisting);
     const nonce = challenge();
     assert.equal((await (await health(proxy.port, { 'x-guard-challenge': nonce })).json()).authProof, hmac(preexisting, nonce));
@@ -120,7 +121,7 @@ test('A2: in-process parallel starts share one token', async () => {
   }
 });
 
-test('A2: parallel OS processes race on token creation without corrupting it', async () => {
+test('A2: parallel OS processes race on token creation without corrupting it', async (t) => {
   const file = tokenFile();
   const childSrc = [
     'const { startServer } = await import(' + JSON.stringify(pathToFileURL(path.join(here, '..', 'src', 'server.js')).href) + ');',
@@ -145,7 +146,7 @@ test('A2: parallel OS processes race on token creation without corrupting it', a
   }
   const token = fs.readFileSync(file, 'utf8').trim();
   assert.match(token, TOKEN_RE);
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assertMode(t, file, 0o600);
 });
 
 test('A2: public health is unchanged without a valid challenge and never echoes the token', async () => {

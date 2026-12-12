@@ -6,6 +6,8 @@
 ## [Unreleased]
 
 ### Added
+- **`scripts/test.mjs` — вход в тесты**: сам перечисляет файлы suite'ов и передаёт их `node --test` (в части сборок Node 22 каталог-аргумент трактуется как модуль → `Cannot find module`), печатает план и наличие приложений (`pi`, `dsh`, `orca`). Pi-extension suite не запускается без установленного Pi (причина видна в плане), `--all` запускает все suite'ы, `--strict` превращает отсутствие приложения/возможности ОС в падение.
+- **`test/support/platform.js`**: `canSymlink()` (пробой в tmp), `gate()` и `assertMode()` — общие проверки среды для suite'ов.
 - **Orca (DSH-чат)**: `make orca-install` ставит launchd-джобу `dev.llm-guard.proxy` (`RunAtLoad`, `KeepAlive`, лог `~/Library/Logs/llm-guard.log` 0600) и managed-блок в `~/.dsh/profiles/acp/cordis.patch.yml`, меняющий `baseURL` только строки `llm-deepseek` (DeepSeek API). Блок содержит статический `models` (V4.1 Flash / V4 Pro / V4 Flash): при локальном `baseURL` DSH не запрашивает официальный listing, и без списка Orca показывает только `deepseek-v4-flash`. Effort-варианты Orca берёт из live-каталога: у модели, открытой хотя бы раз, появляются Off/Low/High/Max. `make orca-status` / `make orca-off`; чужую строку `llm-deepseek` installer не перезаписывает. `DEEPSEEK_BASE_URL` намеренно не используется: он двигает и account-маршрут, из-за чего DeepSeek Account перестаёт отвечать.
 - `make doctor`: показывает `dsh:acp guarded/direct` (в том числе прямой baseURL в патче) и предупреждает `orca-autostart-missing`, если launchd-джоба не загружена. `--no-dsh` отключает скан.
 - `src/orca.js`: managed-блок `acp`-патча (upsert/remove/`profileRoute`), генерация plist; `scripts/orca-install.mjs`; `test/orca.test.js`.
@@ -17,6 +19,8 @@
 
 ### Fixed
 - **Makefile**: цели `doctor/setup/pi-*/orca-*` пробрасывают `ARGS` (напр. `make pi-install ARGS=--package`), `make start-port` пишет отдельный `audit-<port>.jsonl`; устаревшие `make pi-install --package`/`make setup --port` больше не документируются.
+- **Тесты на Windows**: `make test` больше не зависит от трактовки каталога-аргумента (явный список файлов); проверки 0600 на Windows не валят прогон (`assertMode` → TAP `diagnostic`, `--strict` возвращает падение); symlink/`#!/bin/sh`-кейсы Pi-установщика помечаются `SKIP` с причиной; `launchAgentPlist`-тест сравнивает строку, а не RegExp с обратными слэшами Windows-пути.
+- `package.json`: `npm test` → `scripts/test.mjs`, добавлены `test:all`, `test:strict`, `test:quick`; `make test` пробрасывает `ARGS`.
 - **Orca diagnostics**: `doctor` учитывает `DSH_HOME` и managed-порт `acp` (а `orca-status` — `--port` из plist), поэтому установка с нестандартным портом проверяется без флагов.
 - **Named routes**: `/r/<name>/v1/tools/*` теперь 403, а не уходит в глобальный `upstreams.tools` с клиентским auth.
 - **Entropy**: токен с `/` без `+`/`=` больше не детектится как `ENTROPY` (mixed-case+digit ветка больше не обходит `pathLike`).

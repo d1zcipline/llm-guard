@@ -6,7 +6,7 @@ ARGS ?=
 clean:
 	rm -rf test/.tmp
 test: clean
-	node --test test/ pi-extension/test/
+	node scripts/test.mjs $(ARGS)
 quick:
 	node --test test/detect.test.js test/mask.test.js test/sse.test.js
 start:

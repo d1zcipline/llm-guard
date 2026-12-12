@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startServer } from '../../src/server.js';
 import { guardServerArgs } from '../index.ts';
+import { assertMode } from '../../test/support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const extensionSource = path.join(here, '..', 'index.ts');
@@ -206,7 +207,7 @@ test('an unreadable token file leaves the instance unverified', async () => {
   }
 });
 
-test('the runtime log is user-only, including a log left 0644 by an older run', async () => {
+test('the runtime log is user-only, including a log left 0644 by an older run', async (t) => {
   const port = await freePort();
   const dir = runtimeDir(port);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -222,7 +223,7 @@ test('the runtime log is user-only, including a log left 0644 by an older run', 
     extension(pi);
     await handlers.get('session_start')({}, ctx);
 
-    assert.equal(fs.statSync(stale).mode & 0o777, 0o600);
+    assertMode(t, stale, 0o600);
     assert.match(fs.readFileSync(stale, 'utf8'), /stale line/);
   } finally {
     await closeServer(squatted);
