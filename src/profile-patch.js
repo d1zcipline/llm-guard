@@ -30,6 +30,13 @@ function parseScalar(raw) {
   return s;
 }
 
+// A quote starts a quoted scalar only at the beginning of a node; apostrophes and mid-scalar quotes are plain text.
+function isQuoteOpen(text, index) {
+  let j = index - 1;
+  while (j >= 0 && /\s/.test(text[j])) j--;
+  return j < 0 || ',:{['.includes(text[j]);
+}
+
 function splitTopLevel(text) {
   const parts = [];
   let start = 0;
@@ -46,7 +53,7 @@ function splitTopLevel(text) {
       else if (ch === '"') quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if ((ch === "'" || ch === '"') && isQuoteOpen(text, i)) { quote = ch; continue; }
     if (ch === '{' || ch === '[') depth++;
     else if (ch === '}' || ch === ']') depth--;
     else if (ch === ',' && depth === 0) { parts.push(text.slice(start, i).trim()); start = i + 1; }
@@ -69,7 +76,7 @@ function splitKey(text) {
       else if (ch === '"') quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if ((ch === "'" || ch === '"') && isQuoteOpen(text, i)) { quote = ch; continue; }
     if (ch === ':' && (i === text.length - 1 || /\s/.test(text[i + 1]))) {
       return { key: parseScalar(text.slice(0, i)), rest: text.slice(i + 1).trim() };
     }
@@ -151,6 +158,7 @@ function parseBlock(tokens, i, indent) {
   const token = tokens[i];
   if (!token) return [null, i];
   if (token.text === '-' || token.text.startsWith('- ')) return parseSeq(tokens, i, indent);
+  if (token.text.startsWith('{') || token.text.startsWith('[')) return [parseInlineValue(token.text), i + 1];
   if (!splitKey(token.text)) return [parseInlineValue(token.text), i + 1];
   return parseMap(tokens, i, indent, {});
 }
@@ -163,41 +171,121 @@ function unsupported() {
 
 function unquotedText(text) {
   const out = text.split('');
-  let quote = null;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (!quote) {
-      if (ch === "'" || ch === '\"') { quote = ch; out[i] = ' '; }
-      continue;
-    }
+  const n = text.length;
+  let i = 0;
+  const space = ch => ch !== undefined && /\s/.test(ch);
+  const skipSpaces = () => { while (i < n && space(text[i])) i++; };
+  const maskQuoted = () => {
+    const quote = text[i];
     out[i] = ' ';
-    if (quote === "'") {
-      if (ch === "'") {
-        if (text[i + 1] === "'") { out[i + 1] = ' '; i++; }
-        else quote = null;
+    i++;
+    let closed = false;
+    while (i < n) {
+      const ch = text[i];
+      out[i] = ' ';
+      if (quote === "'") {
+        if (ch === "'") {
+          if (text[i + 1] === "'") { out[i + 1] = ' '; i += 2; continue; }
+          i++; closed = true; break;
+        }
+        i++;
+      } else if (ch === '\\') {
+        if (i + 1 < n) { out[i + 1] = ' '; i += 2; } else i++;
+      } else if (ch === '"') {
+        i++; closed = true; break;
+      } else i++;
+    }
+    if (!closed) unsupported();
+  };
+  const scanFlow = () => {
+    const stack = [text[i] === '{' ? '}' : ']'];
+    i++;
+    let expectNode = true;
+    const close = ch => {
+      if (!stack.length || stack[stack.length - 1] !== ch) unsupported();
+      stack.pop();
+      i++;
+      return stack.length === 0;
+    };
+    while (i < n) {
+      const ch = text[i];
+      if (space(ch)) { i++; continue; }
+      if (expectNode) {
+        if (ch === "'" || ch === '"') { maskQuoted(); expectNode = false; continue; }
+        if (ch === '{') { stack.push('}'); i++; expectNode = true; continue; }
+        if (ch === '[') { stack.push(']'); i++; expectNode = true; continue; }
+        if (ch === '}' || ch === ']') { if (close(ch)) return; expectNode = false; continue; }
+        // Plain flow scalar; anchors/tags are detected on the masked line. Quotes and brackets inside it are text.
+        i++;
+        while (i < n) {
+          const c = text[i];
+          if (c === ',' || c === '}' || c === ']') break;
+          if (c === ':' && (i + 1 === n || space(text[i + 1]))) break;
+          i++;
+        }
+        expectNode = false;
+        continue;
       }
-    } else if (ch === '\\') {
-      if (i + 1 < text.length) { out[i + 1] = ' '; i++; }
-    } else if (ch === '\"') quote = null;
+      if (ch === ',') { i++; expectNode = true; continue; }
+      if (ch === ':') { i++; expectNode = true; continue; }
+      if (ch === '}' || ch === ']') { if (close(ch)) return; expectNode = false; continue; }
+      i++;
+    }
+    unsupported();
+  };
+  const scanBlockNode = isKeyCandidate => {
+    if (i >= n) return;
+    const ch = text[i];
+    if (ch === "'" || ch === '"') {
+      maskQuoted();
+      skipSpaces();
+      if (isKeyCandidate && text[i] === ':') {
+        i++;
+        skipSpaces();
+        scanBlockNode(false);
+      } else if (i < n) unsupported();
+      return;
+    }
+    if (ch === '{' || ch === '[') {
+      scanFlow();
+      skipSpaces();
+      if (isKeyCandidate && text[i] === ':') {
+        i++;
+        skipSpaces();
+        scanBlockNode(false);
+      } else if (i < n) unsupported();
+      return;
+    }
+    if (!isKeyCandidate) {
+      i = n;
+      return;
+    }
+    let j = i;
+    while (j < n) {
+      if (text[j] === ':' && (j + 1 === n || space(text[j + 1]))) break;
+      j++;
+    }
+    if (j >= n) { i = n; return; }
+    i = j + 1;
+    skipSpaces();
+    scanBlockNode(false);
+  };
+  while (text[i] === '-' && (i + 1 === n || space(text[i + 1]))) {
+    i++;
+    skipSpaces();
   }
-  if (quote) unsupported();
+  scanBlockNode(true);
   return out.join('');
 }
 
 const ROUTE_BLOCK_SCALAR_KEYS = new Set(['id', 'name', 'config', 'provider', 'providers', 'baseURL', 'api', 'insert', 'llm-deepseek', 'llm-pi-ai']);
 
 function validateLine(trimmed) {
+  if (/^(?:-\s*)+[{[\]]/.test(trimmed)) unsupported();
   const plain = unquotedText(trimmed);
-  if (/(?:^|:\s+|- |[{,\[]\s*)[&*][A-Za-z0-9_-]+/.test(plain)) unsupported();
+  if (/(?:^|:\s+|- |[{,\[]\s*)[&*][^\s,\[\]{}]/.test(plain)) unsupported();
   if (/(?:^|:\s+|- |[{,\[]\s*)!(?:!|[A-Za-z0-9_:/.\-])?/.test(plain)) unsupported();
   if (/(?:^|[\s{,])<<\s*:/.test(plain)) unsupported();
-  if (/^(?:-\s*)+[{[\]]/.test(trimmed)) unsupported();
-  let depth = 0;
-  for (const ch of plain) {
-    if (ch === '{' || ch === '[') depth++;
-    else if (ch === '}' || ch === ']') { depth--; if (depth < 0) unsupported(); }
-  }
-  if (depth !== 0) unsupported();
 }
 
 function parseYaml(text) {
@@ -230,7 +318,7 @@ function parseYaml(text) {
       if (isBlockScalar) {
         const body = trimmed.startsWith('- ') ? trimmed.slice(2).trim() : trimmed;
         const kv = splitKey(body);
-        if (!kv || ROUTE_BLOCK_SCALAR_KEYS.has(String(kv.key))) unsupported();
+        if (kv && ROUTE_BLOCK_SCALAR_KEYS.has(String(kv.key))) unsupported();
       }
       tokens.push({ indent, text: trimmed });
       // Block scalar contents (including blank lines) are text, not keys of the surrounding mapping. Skipping them

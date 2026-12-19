@@ -243,3 +243,63 @@ test('doctor CLI: one unsupported profile makes routes/account/protected unknown
   assert.doesNotMatch(text.stdout, /direct \(not proxied\)/);
   assert.doesNotMatch(text.stdout, /\[warn\] unprotected/);
 });
+
+test('plain scalars with apostrophes or mid-scalar quotes do not hide following routes', () => {
+  for (const value of ["John's Gateway", "Don't panic", 'say "hello" now']) {
+    const key = value === "Don't panic" ? 'text' : 'displayName';
+    const routes = patchOf(
+      '- id: prompt',
+      '  config:',
+      `    ${key}: ${value}`,
+      ...guardedRow('llm-deepseek'),
+    );
+    assert.deepEqual(routes?.map(r => [r.route, r.guarded]), [['dsh:work:llm-deepseek', true]], value);
+  }
+});
+
+test('unbalanced brackets inside a plain block scalar are text, not a malformed flow collection', () => {
+  for (const value of ['plain [ bracket', 'plain { bracket', 'plain ] bracket']) {
+    const routes = patchOf(
+      '- id: prompt',
+      '  config:',
+      `    text: ${value}`,
+      ...guardedRow('llm-deepseek'),
+    );
+    assert.deepEqual(routes?.map(r => [r.route, r.guarded]), [['dsh:work:llm-deepseek', true]], value);
+  }
+});
+
+test('top-level flow collections are parsed, not silently turned into an unrelated empty mapping', () => {
+  const arrayRoutes = patchOf(`[{id: llm-deepseek, config: {baseURL: '${ROOT}'}}]`);
+  assert.deepEqual(arrayRoutes?.map(r => [r.route, r.guarded]), [['dsh:work:llm-deepseek', true]]);
+  const objectRoutes = patchOf(`{llm-deepseek: {baseURL: '${ROOT}'}}`);
+  assert.deepEqual(objectRoutes?.map(r => [r.route, r.guarded]), [['dsh:work', true]]);
+});
+
+test('a sequence-item block scalar skips its body without hiding following routes', () => {
+  const routes = patchOf(
+    '- id: prompt',
+    '  config:',
+    '    items:',
+    '      - |',
+    '        hello',
+    '        world',
+    ...guardedRow('llm-deepseek'),
+  );
+  assert.deepEqual(routes?.map(r => [r.route, r.guarded]), [['dsh:work:llm-deepseek', true]]);
+  const folded = patchOf(
+    '- id: prompt',
+    '  config:',
+    '    items:',
+    '      - >-',
+    '        hello',
+    ...guardedRow('llm-deepseek'),
+  );
+  assert.deepEqual(folded?.map(r => [r.route, r.guarded]), [['dsh:work:llm-deepseek', true]]);
+});
+
+test('anchors and aliases with punctuation in the name are still unsupported', () => {
+  assert.equal(patchOf('- id: llm-deepseek', '  config:', `    baseURL: &.u ${ROOT}`), null);
+  assert.equal(patchOf('- id: llm-deepseek', '  config:', '    baseURL: *.u'), null);
+  assert.equal(patchOf('- id: llm-deepseek', '  config:', `    baseURL: &a.b ${ROOT}`), null);
+});
