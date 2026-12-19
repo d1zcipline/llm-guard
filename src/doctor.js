@@ -1,4 +1,6 @@
 import { configHashOf } from './config.js';
+import { isAccountRoute } from './overrides.js';
+import { parsePatchDocument } from './profile-patch.js';
 
 export { configHashOf };
 
@@ -64,24 +66,45 @@ export function doctorFindings({ health, cfg, routes, configError, configHash, a
 }
 
 // The Account row must stay direct. A baseURL on it (from an older profile or a manual edit) breaks its auth flow,
-// so it is reported as a hazard. A row at the same or a shallower indent ends the block, and only the row's own
-// config level counts: a nested providers map may itself carry baseURL.
-const ROW_ID_RE = /^(\s*)-\s+id:\s*['"]?([^'"\s#]+)['"]?/;
-export function accountBaseURLInPatch(text) {
-  const lines = String(text ?? '').split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const row = ROW_ID_RE.exec(lines[i]);
-    if (!row || !/account(?:$|[-_])/i.test(row[2])) continue;
-    const indent = row[1].length;
-    for (let j = i + 1; j < lines.length; j++) {
-      const next = ROW_ID_RE.exec(lines[j]);
-      if (next && next[1].length <= indent) break;
-      const base = /^(\s*)baseURL\s*:/.exec(lines[j]);
-      // config sits two spaces under the row and its fields four: anything deeper belongs to a nested map.
-      if (base && base[1].length > indent && base[1].length <= indent + 6) return true;
+// so it is reported as a hazard. Determine it from parsed YAML: only the row's own config level counts, and text
+// inside block scalars or nested maps (providers.gw.baseURL) is not a config field. null means unknown/unparseable.
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function collectAccountBaseURLs(node, out) {
+  if (Array.isArray(node)) { for (const item of node) collectAccountBaseURLs(item, out); return; }
+  if (!isPlainObject(node)) return;
+  if (Array.isArray(node.insert)) collectAccountBaseURLs(node.insert, out);
+  if (typeof node.id === 'string' && isAccountRoute(node.id)) {
+    const config = isPlainObject(node.config) ? node.config : null;
+    if ((config && Object.hasOwn(config, 'baseURL')) || Object.hasOwn(node, 'baseURL')) out.push(node.id);
+  }
+}
+
+// IDs of Account rows that carry a baseURL at their own config level; null when the patch is unknown.
+export function accountBaseURLsInPatch(text) {
+  const doc = parsePatchDocument(text);
+  if (doc === null || (typeof doc !== 'object')) return null;
+  const out = [];
+  if (Array.isArray(doc)) {
+    collectAccountBaseURLs(doc, out);
+  } else {
+    for (const [key, value] of Object.entries(doc)) {
+      if (!isPlainObject(value)) continue;
+      if (key === 'insert') { collectAccountBaseURLs(value, out); continue; }
+      if (!isAccountRoute(key)) continue;
+      const config = isPlainObject(value.config) ? value.config : null;
+      if ((config && Object.hasOwn(config, 'baseURL')) || Object.hasOwn(value, 'baseURL')) out.push(key);
     }
   }
-  return false;
+  return out;
+}
+
+export function accountBaseURLInPatch(text) {
+  const ids = accountBaseURLsInPatch(text);
+  if (ids === null) return null;
+  return ids.length > 0;
 }
 
 // Account hazards are independent of guard health: they must surface even when the guard cannot be verified.

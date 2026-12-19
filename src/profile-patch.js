@@ -342,6 +342,12 @@ function parseYaml(text) {
   }
 }
 
+// Safe shared document parser for doctor/account checks: same fail-closed rules as dshPatchRoutes;
+// null means the patch is empty/comments-only or uses unsupported YAML (unknown, never an empty patch).
+export function parsePatchDocument(text) {
+  return parseYaml(text);
+}
+
 function makeRoute(label, baseURL, api, port) {
   const value = typeof baseURL === 'string' ? baseURL : null;
   return { route: label, baseURL: value, ...routeGuardInfo(value, port, api) };

@@ -99,13 +99,15 @@ function dshRoutes(port) {
 }
 
 // The account row is deliberately untouched, but an old or hand-edited profile patch may still carry a baseURL
-// on it, so scan for that. Unknown patches make the account scan unknown too instead of a false direct.
+// on it, so inspect the parsed document (not raw text). Unknown patches make the account scan unknown too.
 function dshAccountRoutes() {
   const patches = profilePatches();
   if (patches === null) return null;
   const routes = [];
   for (const { name, text } of patches) {
-    if (accountBaseURLInPatch(text)) routes.push({ route: 'dsh:' + name + ':account' });
+    const hit = accountBaseURLInPatch(text);
+    if (hit === null) return null;
+    if (hit) routes.push({ route: 'dsh:' + name + ':account' });
   }
   return routes;
 }
@@ -130,7 +132,7 @@ if (!token) {
 }
 
 const routes = dshRoutes(port);
-// An unknown patch (unsupported YAML, unreadable profile) also makes the regex account scan unknown, never direct.
+// An unknown patch (unsupported YAML, unreadable profile) also makes the account scan unknown, never direct.
 const accountRoutes = routes === null ? null : dshAccountRoutes();
 const deepseekBaseUrl = Boolean(process.env.DEEPSEEK_BASE_URL);
 if (unverified) {

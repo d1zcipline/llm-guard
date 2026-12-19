@@ -8,6 +8,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { accountBaseURLInPatch } from '../src/doctor.js';
+import { parsePatchDocument } from '../src/profile-patch.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -133,35 +135,51 @@ try {
 }
 if (profileError) add('profiles directory', 'warn', 'cannot read ' + profileRoot + ': ' + profileError);
 
-// Entries may be nested under an insert list, so any dash starts a block; only an id-bearing block can be a route.
-function blocksOf(text) {
-  const blocks = [];
-  let current = null;
-  for (const line of text.split(/\r?\n/)) {
-    if (/^\s*-\s/.test(line)) {
-      if (current) blocks.push(current);
-      const id = /^\s*-\s+id:\s*['"]?([^'"\s]+)/.exec(line);
-      current = { id: id ? id[1] : null, baseURL: false };
-      continue;
+// Rows come from the same fail-closed parser as doctor: block scalar bodies and nested maps are not fields.
+function profileRows(text) {
+  const doc = parsePatchDocument(text);
+  if (doc === null) return null;
+  const rows = [];
+  const containsBaseURL = value => {
+    if (Array.isArray(value)) return value.some(containsBaseURL);
+    if (!value || typeof value !== 'object') return false;
+    if (Object.hasOwn(value, 'baseURL')) return true;
+    return Object.values(value).some(containsBaseURL);
+  };
+  const walk = node => {
+    if (Array.isArray(node)) { for (const item of node) walk(item); return; }
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node.insert)) walk(node.insert);
+    if (typeof node.id === 'string' && node.config && typeof node.config === 'object' && !Array.isArray(node.config)) {
+      rows.push({ id: node.id, baseURL: containsBaseURL(node.config) || Object.hasOwn(node, 'baseURL') });
     }
-    if (current && /^\s*baseURL:\s*\S/.test(line)) current.baseURL = true;
+  };
+  if (Array.isArray(doc)) walk(doc);
+  else if (typeof doc === 'object') {
+    for (const [key, value] of Object.entries(doc)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      if (key === 'insert') { walk(value); continue; }
+      if (key === 'llm-deepseek' && Object.hasOwn(value, 'baseURL')) { rows.push({ id: key, baseURL: true }); continue; }
+      if (value.config && typeof value.config === 'object' && !Array.isArray(value.config)) {
+        rows.push({ id: key, baseURL: containsBaseURL(value.config) || Object.hasOwn(value, 'baseURL') });
+      } else if (containsBaseURL(value)) rows.push({ id: key, baseURL: true });
+    }
   }
-  if (current) blocks.push(current);
-  return blocks;
+  return rows;
 }
 
 for (const name of profileNames) {
   let text;
   try { text = fs.readFileSync(path.join(profileRoot, name, 'cordis.patch.yml'), 'utf8'); } catch { continue; }
-  const blocks = blocksOf(text);
+  const rows = profileRows(text) ?? [];
   // The account entry must not be routed through the guard: rewriting it breaks DSH sign-in.
-  const accountBaseURL = blocks.some(block => block.id && /account(?:$|[-_])/i.test(block.id) && block.baseURL);
+  const accountBaseURL = accountBaseURLInPatch(text) === true;
   profiles.push({
     name,
     patch: 'present',
-    baseURL: blocks.some(block => block.baseURL),
+    baseURL: rows.some(row => row.baseURL),
     accountBaseURL,
-    llmDeepseekBaseURL: blocks.some(block => block.id === 'llm-deepseek' && block.baseURL),
+    llmDeepseekBaseURL: rows.some(row => row.id === 'llm-deepseek' && row.baseURL),
   });
 }
 

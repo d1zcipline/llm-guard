@@ -441,3 +441,101 @@ test('doctor reports unknown routes when the profiles directory is missing or un
     try { await check(unreadable); } finally { fs.chmodSync(unreadable, 0o700); }
   }
 });
+
+test('accountBaseURLInPatch ignores baseURL text inside block scalars and nested maps', () => {
+  const notes = [
+    '- id: llm-deepseek-account',
+    '  config:',
+    '    notes: |',
+    '      baseURL: https://api.deepseek.com',
+    '    enabled: true',
+  ].join('\n');
+  assert.equal(accountBaseURLInPatch(notes), false);
+  const notesWithReal = [
+    '- id: llm-deepseek-account',
+    '  config:',
+    '    notes: |-',
+    '      baseURL: https://api.deepseek.com',
+    '    baseURL: https://account.deepseek.com',
+  ].join('\n');
+  assert.equal(accountBaseURLInPatch(notesWithReal), true);
+  const nested = '- id: llm-deepseek-account\n  config:\n    providers:\n      gw:\n        baseURL: https://gw.example\n';
+  assert.equal(accountBaseURLInPatch(nested), false);
+  const scalarField = '- id: llm-deepseek-account\n  config:\n    baseURL: |\n      https://api.deepseek.com\n';
+  assert.notEqual(accountBaseURLInPatch(scalarField), true, 'a block scalar baseURL is unknown, never a confirmed override');
+});
+
+test('accountBaseURLInPatch reads flow-style account rows and preserves quoted/nested-insert forms', () => {
+  assert.equal(accountBaseURLInPatch("- id: llm-deepseek-account\n  config: {baseURL: 'https://api.deepseek.com'}\n"), true);
+  assert.equal(accountBaseURLInPatch("[{id: 'llm-deepseek-account', config: {baseURL: 'https://api.deepseek.com'}}]\n"), true);
+  assert.equal(accountBaseURLInPatch("{llm-deepseek-account: {baseURL: 'https://api.deepseek.com'}}\n"), true);
+  assert.equal(accountBaseURLInPatch("[{id: llm-deepseek-account, config: {enabled: true}}]\n"), false);
+  assert.equal(accountBaseURLInPatch('- insert:\n    - id: "llm-deepseek-account"\n      config:\n        baseURL: https://api.deepseek.com\n'), true);
+  assert.equal(accountBaseURLInPatch('[{"id": "llm-deepseek-account", "config": {"baseURL": "https://api.deepseek.com"}}]\n'), true);
+  assert.equal(accountBaseURLInPatch('# comments only\n'), null);
+});
+
+test('doctor CLI ignores baseURL text inside an account block scalar', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('account-notes-token');
+  const configPath = writeConfig('account-notes.json', guardConfig(port, { auditFile: tmpFile('account-notes-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const profiles = writeProfiles('account-notes-profiles', { desktop: [
+    '- id: llm-deepseek-account',
+    '  config:',
+    '    notes: |',
+    '      baseURL: https://api.deepseek.com',
+    '- id: llm-deepseek',
+    '  config:',
+    '    baseURL: http://127.0.0.1:' + port,
+  ].join('\n') + '\n' });
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.deepEqual(parsed.accountRoutes, []);
+  assert.equal(parsed.findings.some(f => f.code === 'account-guard-override'), false);
+  assert.equal(parsed.protected, true);
+});
+
+test('doctor CLI reports a flow-style account baseURL override', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('account-flow-token');
+  const configPath = writeConfig('account-flow.json', guardConfig(port, { auditFile: tmpFile('account-flow-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const profiles = writeProfiles('account-flow-profiles', { desktop: "- id: llm-deepseek-account\n  config: {baseURL: 'https://api.deepseek.com'}\n" });
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--json']);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.deepEqual(parsed.accountRoutes, [{ route: 'dsh:desktop:account' }]);
+  assert.equal(parsed.findings.some(f => f.code === 'account-guard-override' && f.severity === 'error'), true);
+});
+
+test('doctor CLI treats an unparseable account patch as unknown, not direct or override', async () => {
+  const port = await freePort();
+  const tokenFile = writeToken('account-unknown-token');
+  const configPath = writeConfig('account-unknown.json', guardConfig(port));
+  const profiles = writeProfiles('account-unknown-profiles', { desktop: [
+    '- id: llm-deepseek-account',
+    '  config:',
+    '    baseURL: https://api.deepseek.com',
+    '---',
+    '- id: llm-deepseek',
+    '  config:',
+    '    baseURL: http://127.0.0.1:' + port,
+  ].join('\n') + '\n' });
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.routes, null);
+  assert.equal(parsed.protected, null);
+  assert.equal(parsed.accountRoutes, null);
+  assert.equal(parsed.findings.some(f => f.code === 'routes-unknown' && f.severity === 'info'), true);
+  assert.equal(parsed.findings.some(f => ['account-guard-override', 'unprotected', 'fail-closed', 'stopped'].includes(f.code)), false);
+  const text = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles]);
+  assert.equal(text.status, 0, text.stdout + text.stderr);
+  assert.match(text.stdout, /account: unknown/);
+  assert.match(text.stdout, /routes: unknown/);
+  assert.doesNotMatch(text.stdout, /account: direct/);
+});
