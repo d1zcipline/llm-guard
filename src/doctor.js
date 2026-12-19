@@ -20,9 +20,11 @@ export function displayBaseURL(value) {
 export function doctorFindings({ health, cfg, routes, configError, configHash, accountRoutes = [], deepseekBaseUrl = false, port = null }) {
   const findings = [];
   const knownRoutes = Array.isArray(routes) ? routes : null;
-  const guardedHere = (knownRoutes ?? []).filter(r => r.guarded && (port == null || r.guardPort == null || r.guardPort === port));
-  const guardedElsewhere = (knownRoutes ?? []).filter(r => r.guarded && port != null && r.guardPort != null && r.guardPort !== port);
-  const wrongPath = (knownRoutes ?? []).filter(r => r.wrongPath);
+  // Only the effective declaration of a provider route describes live traffic; shadowed duplicates are ignored.
+  const activeRoutes = (knownRoutes ?? []).filter(r => r && !r.shadowed);
+  const guardedHere = activeRoutes.filter(r => r.guarded && (port == null || r.guardPort == null || r.guardPort === port));
+  const guardedElsewhere = activeRoutes.filter(r => r.guarded && port != null && r.guardPort != null && r.guardPort !== port);
+  const wrongPath = activeRoutes.filter(r => r.wrongPath);
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
   if (!knownRoutes) findings.push({ severity: 'info', code: 'routes-unknown', message: 'configEditor unavailable; routes were not inspected' });
   if (health?.foreign) {
@@ -108,6 +110,6 @@ export function accountFindings({ accountRoutes = [], deepseekBaseUrl = false } 
 // When the probed port is supplied, a route to another guard instance cannot borrow this instance's health.
 export function protectedState(health, routes, port = null) {
   if (routes === null || routes === undefined) return null;
-  const guardedHere = routes.filter(r => r.guarded && (port == null || r.guardPort == null || r.guardPort === port));
+  const guardedHere = routes.filter(r => r && !r.shadowed && r.guarded && (port == null || r.guardPort == null || r.guardPort === port));
   return health?.guard === true && health.mode === 'mask' && guardedHere.length > 0;
 }

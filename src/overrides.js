@@ -100,31 +100,88 @@ export function accountRoutes(configs) {
   return routes;
 }
 
-// Which provider routes point at the guard. configs: live row configs [{id, config, override}].
-export function routeSummary(configs, port, catalog = null) {
-  if (configs == null) return null;
-  const routes = [];
-  for (const row of configs) {
-    const { id, config } = row;
-    if (isAccountRoute(id)) continue;
+// Flatten live row configs into declarations in input (declaration) order. DSH serves the last declaration of a
+// pi-ai provider key in the composed entry list: the adapter's providers dict sits at its row position and every
+// provider row is another declaration of the same provider key. Duplicate groups are marked, singletons are not.
+function routeDeclarations(configs) {
+  const decls = [];
+  for (const row of configs ?? []) {
+    const { id, config, override } = row;
+    if (isAccountRoute(id)) {
+      decls.push({ kind: 'account', id, route: id, config, override: override ?? {} });
+      continue;
+    }
     if (id === 'llm-deepseek') {
-      const baseURL = config?.baseURL ?? null;
-      routes.push({ route: id, baseURL, ...routeGuardInfo(baseURL, port, 'anthropic-messages') });
+      decls.push({ kind: 'deepseek', id, route: id, config, override: override ?? {} });
       continue;
     }
     if (id === 'llm-pi-ai') {
       for (const [name, p] of Object.entries(config?.providers ?? {})) {
-        const baseURL = p?.baseURL ?? null;
-        const cat = p?.api ? null : catalog?.[name] ?? null;
-        routes.push({ route: `${id}:${name}`, baseURL, ...routeGuardInfo(baseURL, port, p?.api, cat) });
+        decls.push({
+          kind: 'pi-ai', declaredBy: 'dict', id, route: `${id}:${name}`, provider: name,
+          config: p, override: override?.providers?.[name] ?? {},
+        });
       }
       continue;
     }
     if (isPiAiProviderRow(row)) {
-      const baseURL = config?.baseURL ?? null;
-      const cat = config?.api ? null : catalog?.[config?.provider] ?? null;
-      routes.push({ route: id, baseURL, ...routeGuardInfo(baseURL, port, config?.api, cat) });
+      // A provider row without a provider key names no logical route and cannot shadow or be shadowed.
+      if (typeof config?.provider !== 'string' || !config.provider) continue;
+      decls.push({
+        kind: 'pi-ai', declaredBy: 'row', id, route: id, provider: config.provider,
+        config, override: override ?? {},
+      });
     }
+  }
+  const groups = new Map();
+  for (const decl of decls) {
+    if (decl.kind !== 'pi-ai') continue;
+    const group = groups.get(decl.provider) ?? [];
+    group.push(decl);
+    groups.set(decl.provider, group);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const effective = group[group.length - 1];
+    for (const decl of group) {
+      decl.duplicate = true;
+      decl.effective = decl === effective;
+      decl.shadowed = decl !== effective;
+      if (decl.shadowed) decl.shadowedBy = effective.route;
+    }
+  }
+  return { decls, groups };
+}
+
+function aliasSet(decl, groups) {
+  if (decl.kind !== 'pi-ai') return new Set([decl.route]);
+  const aliases = new Set([`llm-pi-ai:${decl.provider}`]);
+  for (const d of groups.get(decl.provider) ?? [decl]) aliases.add(d.route);
+  return aliases;
+}
+
+// Which provider routes point at the guard. configs: live row configs [{id, config, override}] in declaration order.
+export function routeSummary(configs, port, catalog = null) {
+  if (configs == null) return null;
+  const routes = [];
+  for (const decl of routeDeclarations(configs).decls) {
+    if (decl.kind === 'account') continue;
+    if (decl.kind === 'deepseek') {
+      const baseURL = decl.config?.baseURL ?? null;
+      routes.push({ route: decl.route, baseURL, ...routeGuardInfo(baseURL, port, 'anthropic-messages') });
+      continue;
+    }
+    const baseURL = decl.config?.baseURL ?? null;
+    const cat = decl.config?.api ? null : catalog?.[decl.provider] ?? null;
+    const entry = { route: decl.route, baseURL, ...routeGuardInfo(baseURL, port, decl.config?.api, cat) };
+    if (decl.duplicate) {
+      entry.effective = decl.effective;
+      entry.shadowed = decl.shadowed;
+      entry.declaredBy = decl.declaredBy;
+      entry.provider = decl.provider;
+      if (decl.shadowed) entry.shadowedBy = decl.shadowedBy;
+    }
+    routes.push(entry);
   }
   return routes;
 }
@@ -138,53 +195,43 @@ export function overridePlan(configs, port, routes, catalog = null) {
   const root = `http://127.0.0.1:${port}`;
   const want = routes ? new Set(routes) : null;
   const plan = [];
-  for (const row of configs ?? []) {
-    const { id, config, override } = row;
+  const { decls, groups } = routeDeclarations(configs);
+  for (const decl of decls) {
+    const { id } = decl;
     // Always, even when explicitly requested: pointing Account at the guard breaks its own auth flow.
-    if (isAccountRoute(id)) { plan.push({ route: id, skip: 'account route is never proxied' }); continue; }
-    if (id === 'llm-deepseek') {
-      if (want && !want.has(id)) continue;
-      const previous = config?.baseURL ?? null;
+    if (decl.kind === 'account') { plan.push({ route: id, skip: 'account route is never proxied' }); continue; }
+    if (decl.kind === 'deepseek') {
+      if (want && !want.has(decl.route)) continue;
+      const previous = decl.config?.baseURL ?? null;
       if (guardedUrl(previous, port, 'anthropic')) { plan.push({ route: id, skip: 'already guarded' }); continue; }
-      plan.push({ route: id, entryId: id, protocol: 'anthropic', url: root, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
+      plan.push({ route: id, entryId: id, protocol: 'anthropic', url: root, previous, own: Object.hasOwn(decl.override ?? {}, 'baseURL') });
       continue;
     }
-    if (id === 'llm-pi-ai') {
-      for (const [name, p] of Object.entries(config?.providers ?? {})) {
-        const route = `${id}:${name}`;
-        if (want && !want.has(route)) continue;
-        if (isUnsupportedApi(p?.api)) { plan.push({ route, skip: unsupportedReason(p.api) }); continue; }
-        let protocol = apiProtocol(p?.api);
-        const cat = p?.api ? null : catalog?.[name] ?? null;
-        if (!protocol && !p?.api) {
-          if (cat === 'anthropic' || cat === 'openai') protocol = cat;
-          else if (cat === 'mixed') { plan.push({ route, skip: 'catalog models use multiple protocols; set api explicitly or configure routes.<name>' }); continue; }
-          else if (cat === 'unsupported') { plan.push({ route, skip: 'catalog provider uses a protocol the guard does not serve' }); continue; }
-        }
-        if (!protocol) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
-        const url = protocol === 'anthropic' ? root : `${root}/v1`;
-        const previous = p?.baseURL ?? null;
-        if (guardedUrl(previous, port, protocol)) { plan.push({ route, skip: 'already guarded' }); continue; }
-        const own = Object.hasOwn((override ?? {}).providers ?? {}, name) && Object.hasOwn((override ?? {}).providers?.[name] ?? {}, 'baseURL');
-        plan.push({ route, entryId: id, provider: name, protocol, url, previous, own });
-      }
-      continue;
+    // The routes selector addresses logical provider routes: an effective label, the canonical
+    // llm-pi-ai:<provider> key or any shadowed label of the same provider resolves to the effective declaration.
+    if (want) {
+      let wanted = false;
+      for (const alias of aliasSet(decl, groups)) if (want.has(alias)) { wanted = true; break; }
+      if (!wanted) continue;
     }
-    if (isPiAiProviderRow(row)) {
-      if (want && !want.has(id)) continue;
-      if (isUnsupportedApi(config?.api)) { plan.push({ route: id, skip: unsupportedReason(config.api) }); continue; }
-      let protocol = apiProtocol(config?.api);
-      const cat = config?.api ? null : catalog?.[config?.provider] ?? null;
-      if (!protocol && !config?.api) {
-        if (cat === 'anthropic' || cat === 'openai') protocol = cat;
-        else if (cat === 'mixed') { plan.push({ route: id, skip: 'catalog models use multiple protocols; set api explicitly or configure routes.<name>' }); continue; }
-        else if (cat === 'unsupported') { plan.push({ route: id, skip: 'catalog provider uses a protocol the guard does not serve' }); continue; }
-      }
-      if (!protocol) { plan.push({ route: id, skip: 'api missing or unsupported; set api explicitly' }); continue; }
-      const url = protocol === 'anthropic' ? root : `${root}/v1`;
-      const previous = config?.baseURL ?? null;
-      if (guardedUrl(previous, port, protocol)) { plan.push({ route: id, skip: 'already guarded' }); continue; }
-      plan.push({ route: id, entryId: id, protocol, url, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
+    const { route, config: p } = decl;
+    if (decl.shadowed) { plan.push({ route, skip: `shadowed by ${decl.shadowedBy}` }); continue; }
+    if (isUnsupportedApi(p?.api)) { plan.push({ route, skip: unsupportedReason(p.api) }); continue; }
+    let protocol = apiProtocol(p?.api);
+    const cat = p?.api ? null : catalog?.[decl.provider] ?? null;
+    if (!protocol && !p?.api) {
+      if (cat === 'anthropic' || cat === 'openai') protocol = cat;
+      else if (cat === 'mixed') { plan.push({ route, skip: 'catalog models use multiple protocols; set api explicitly or configure routes.<name>' }); continue; }
+      else if (cat === 'unsupported') { plan.push({ route, skip: 'catalog provider uses a protocol the guard does not serve' }); continue; }
+    }
+    if (!protocol) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
+    const url = protocol === 'anthropic' ? root : `${root}/v1`;
+    const previous = p?.baseURL ?? null;
+    if (guardedUrl(previous, port, protocol)) { plan.push({ route, skip: 'already guarded' }); continue; }
+    if (decl.declaredBy === 'dict') {
+      plan.push({ route, entryId: id, provider: decl.provider, protocol, url, previous, own: Object.hasOwn(decl.override ?? {}, 'baseURL') });
+    } else {
+      plan.push({ route, entryId: id, protocol, url, previous, own: Object.hasOwn(decl.override ?? {}, 'baseURL') });
     }
   }
   // One guard instance forwards a protocol to exactly one configured upstream: routing two different hosts through

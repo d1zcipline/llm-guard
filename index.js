@@ -95,7 +95,7 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       properties: {
         action: { type: 'string', enum: ['status', 'doctor', 'stats', 'init-config', 'apply-overrides', 'remove-overrides'], description: 'Operation to perform.' },
         configPath: { type: 'string', description: 'Guard config.json path; relative paths resolve from the llm-guard package directory. Omit for the plugin row configPath or the package default.' },
-        routes: { type: 'array', items: { type: 'string' }, description: 'Route ids for apply-overrides: llm-deepseek, llm-pi-ai:<provider>, or a pi-ai provider-row id. Omit for all configurable routes; guarded routes and unknown protocols are skipped.' },
+        routes: { type: 'array', items: { type: 'string' }, description: 'Logical provider routes for apply-overrides: llm-deepseek, llm-pi-ai:<provider>, or a pi-ai provider-row id. Selectors resolve to the effective declaration of a duplicated provider; shadowed declarations are never edited. Omit for all configurable routes; guarded routes and unknown protocols are skipped.' },
       },
       required: ['action'],
     },
@@ -242,7 +242,7 @@ export async function apply(ctx, config = {}) {
   try {
     const cfg = loadPluginConfig(resolveConfigPath(configPathOf(row)));
     const routes = routeSummary(readRowConfigs(ctx), cfg.port, catalogProtocols);
-    if (routes?.length && !routes.some(r => r.guarded)) {
+    if (routes?.length && !routes.some(r => r.guarded && !r.shadowed)) {
       logger.warn('llm-guard is running on 127.0.0.1:%d but no provider route points at it; API traffic is NOT masked', cfg.port);
     }
   } catch { /* diagnostics only: a config problem already failed activation above */ }
