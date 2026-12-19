@@ -66,35 +66,46 @@ for (let i = 0; i < args.length; i++) {
 
 // DSH writes overrides into the profile patch. Read scalar baseURLs of actual route rows/providers, with comments
 // stripped and quotes decoded, and classify them with the same protocol-aware guardedUrl as the plugin.
-function dshRoutes(port) {
+// One unreadable or unsupported profile makes the whole inspection unknown; a partial list is never safe.
+let patchesCache;
+function profilePatches() {
   if (!opts.dsh) return null;
-  const routes = [];
+  if (patchesCache !== undefined) return patchesCache;
   let profiles;
-  try { profiles = fs.readdirSync(opts.profiles, { withFileTypes: true }); } catch { return null; }
+  try { profiles = fs.readdirSync(opts.profiles, { withFileTypes: true }); } catch { return (patchesCache = null); }
+  const patches = [];
   for (const entry of profiles) {
     if (!entry.isDirectory()) continue;
     let text;
     try { text = fs.readFileSync(path.join(opts.profiles, entry.name, 'cordis.patch.yml'), 'utf8'); } catch (e) {
       if (e?.code === 'ENOENT') continue;
-      return null;
+      return (patchesCache = null);
     }
-    routes.push(...dshPatchRoutes(text, 'dsh:' + entry.name, port));
+    patches.push({ name: entry.name, text });
+  }
+  return (patchesCache = patches);
+}
+
+function dshRoutes(port) {
+  const patches = profilePatches();
+  if (patches === null) return null;
+  const routes = [];
+  for (const { name, text } of patches) {
+    const parsed = dshPatchRoutes(text, 'dsh:' + name, port);
+    if (parsed === null) return null;
+    routes.push(...parsed);
   }
   return routes;
 }
 
 // The account row is deliberately untouched, but an old or hand-edited profile patch may still carry a baseURL
-// on it, so scan for that.
+// on it, so scan for that. Unknown patches make the account scan unknown too instead of a false direct.
 function dshAccountRoutes() {
-  if (!opts.dsh) return [];
+  const patches = profilePatches();
+  if (patches === null) return null;
   const routes = [];
-  let profiles;
-  try { profiles = fs.readdirSync(opts.profiles, { withFileTypes: true }); } catch { return routes; }
-  for (const entry of profiles) {
-    if (!entry.isDirectory()) continue;
-    let text;
-    try { text = fs.readFileSync(path.join(opts.profiles, entry.name, 'cordis.patch.yml'), 'utf8'); } catch { continue; }
-    if (accountBaseURLInPatch(text)) routes.push({ route: 'dsh:' + entry.name + ':account' });
+  for (const { name, text } of patches) {
+    if (accountBaseURLInPatch(text)) routes.push({ route: 'dsh:' + name + ':account' });
   }
   return routes;
 }
@@ -119,12 +130,14 @@ if (!token) {
 }
 
 const routes = dshRoutes(port);
-const accountRoutes = dshAccountRoutes();
+// An unknown patch (unsupported YAML, unreadable profile) also makes the regex account scan unknown, never direct.
+const accountRoutes = routes === null ? null : dshAccountRoutes();
 const deepseekBaseUrl = Boolean(process.env.DEEPSEEK_BASE_URL);
 if (unverified) {
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
   findings.push({ severity: 'warn', code: 'unverified', message: 'guard answers but ' + opts.token + ' is not readable, so this check cannot verify it', remedy: 'restart the guard to recreate the token file, or pass --token <file>' });
-  findings.push(...accountFindings({ accountRoutes, deepseekBaseUrl }));
+  if (routes === null) findings.push({ severity: 'info', code: 'routes-unknown', message: 'routes were not inspected' });
+  findings.push(...accountFindings({ accountRoutes: accountRoutes ?? [], deepseekBaseUrl }));
 } else {
   findings.push(...doctorFindings({
     health,
@@ -132,7 +145,7 @@ if (unverified) {
     routes,
     configError,
     configHash: cfg ? configHashOf(cfg) : null,
-    accountRoutes,
+    accountRoutes: accountRoutes ?? [],
     deepseekBaseUrl,
     port,
   }));
@@ -157,12 +170,15 @@ if (opts.json) {
 } else {
   const lines = ['llm-guard doctor', '  config: ' + (configError ? 'ERROR ' + configError : 'ok ' + opts.config), '  port: ' + port];
   lines.push('  guard: ' + (unverified ? 'up unverified' : health?.guard ? 'up verified mode=' + health.mode + ' version=' + health.version : health?.foreign ? 'up foreign (' + health.foreign + ')' : 'not running'));
-  if (routes === null) lines.push('  routes: unknown (not inspected)');
+  if (routes === null) lines.push('  routes: unknown');
   else {
     if (!routes.length) lines.push('  routes: none point at the guard');
-    for (const route of safeRoutes) lines.push('  route: ' + route.route + ' ' + (route.guarded ? 'guarded' : route.wrongPath ? 'direct wrong-path' : 'direct') + ' ' + (route.baseURL ?? ''));
+    for (const route of safeRoutes) {
+      const state = route.shadowed ? 'shadowed by ' + route.shadowedBy : route.guarded ? 'guarded' : route.wrongPath ? 'direct wrong-path' : 'direct';
+      lines.push('  route: ' + route.route + ' ' + state + ' ' + (route.baseURL ?? ''));
+    }
   }
-  lines.push('  account: ' + (accountRoutes.length || deepseekBaseUrl ? 'OVERRIDE - account traffic must go direct' : 'direct (not proxied)'));
+  lines.push('  account: ' + (deepseekBaseUrl || (accountRoutes && accountRoutes.length) ? 'OVERRIDE - account traffic must go direct' : accountRoutes === null ? 'unknown' : 'direct (not proxied)'));
   lines.push('  protected: ' + (summary.protected === null ? 'unknown' : summary.protected ? 'yes' : 'no'));
   if (!findings.length) lines.push('  findings: none');
   for (const finding of findings) {

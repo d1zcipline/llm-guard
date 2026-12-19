@@ -81,16 +81,21 @@ function parseInlineValue(raw) {
   const s = raw.trim();
   if (s === '{}') return {};
   if (s === '[]') return [];
-  if (s.startsWith('{') && s.endsWith('}')) {
+  if (s.startsWith('{')) {
+    if (!s.endsWith('}')) unsupported();
     const flow = {};
     for (const part of splitTopLevel(s.slice(1, -1))) {
       const kv = splitKey(part);
-      if (!kv) continue;
+      if (!kv) unsupported();
       flow[kv.key] = kv.rest === '' ? null : parseInlineValue(kv.rest);
     }
     return flow;
   }
-  if (s.startsWith('[') && s.endsWith(']')) return splitTopLevel(s.slice(1, -1)).map(parseInlineValue);
+  if (s.startsWith('[')) {
+    if (!s.endsWith(']')) unsupported();
+    return splitTopLevel(s.slice(1, -1)).map(parseInlineValue);
+  }
+  if (s === '') unsupported();
   return parseScalar(s);
 }
 
@@ -106,7 +111,7 @@ function parseMap(tokens, i, indent, obj = {}) {
     const token = tokens[i];
     if (token.indent !== indent || token.text === '-' || token.text.startsWith('- ')) break;
     const kv = splitKey(token.text);
-    if (!kv) { i++; continue; }
+    if (!kv) unsupported();
     i++;
     const [value, next] = assignValue(tokens, i, indent, kv.rest);
     obj[kv.key] = value;
@@ -146,33 +151,107 @@ function parseBlock(tokens, i, indent) {
   const token = tokens[i];
   if (!token) return [null, i];
   if (token.text === '-' || token.text.startsWith('- ')) return parseSeq(tokens, i, indent);
+  if (!splitKey(token.text)) return [parseInlineValue(token.text), i + 1];
   return parseMap(tokens, i, indent, {});
+}
+
+// Anchors/aliases, tags, merge keys and multi-line flow cannot be resolved by this minimal reader. Treating
+// them as plain strings could turn a guarded route into a false direct or hide one, so the whole patch is unknown.
+function unsupported() {
+  throw new Error('unsupported yaml');
+}
+
+function unquotedText(text) {
+  const out = text.split('');
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (!quote) {
+      if (ch === "'" || ch === '\"') { quote = ch; out[i] = ' '; }
+      continue;
+    }
+    out[i] = ' ';
+    if (quote === "'") {
+      if (ch === "'") {
+        if (text[i + 1] === "'") { out[i + 1] = ' '; i++; }
+        else quote = null;
+      }
+    } else if (ch === '\\') {
+      if (i + 1 < text.length) { out[i + 1] = ' '; i++; }
+    } else if (ch === '\"') quote = null;
+  }
+  if (quote) unsupported();
+  return out.join('');
+}
+
+const ROUTE_BLOCK_SCALAR_KEYS = new Set(['id', 'name', 'config', 'provider', 'providers', 'baseURL', 'api', 'insert', 'llm-deepseek', 'llm-pi-ai']);
+
+function validateLine(trimmed) {
+  const plain = unquotedText(trimmed);
+  if (/(?:^|:\s+|- |[{,\[]\s*)[&*][A-Za-z0-9_-]+/.test(plain)) unsupported();
+  if (/(?:^|:\s+|- |[{,\[]\s*)!(?:!|[A-Za-z0-9_:/.\-])?/.test(plain)) unsupported();
+  if (/(?:^|[\s{,])<<\s*:/.test(plain)) unsupported();
+  if (/^(?:-\s*)+[{[\]]/.test(trimmed)) unsupported();
+  let depth = 0;
+  for (const ch of plain) {
+    if (ch === '{' || ch === '[') depth++;
+    else if (ch === '}' || ch === ']') { depth--; if (depth < 0) unsupported(); }
+  }
+  if (depth !== 0) unsupported();
 }
 
 function parseYaml(text) {
   const tokens = [];
   const lines = String(text ?? '').split(/\r?\n/);
-  for (let index = 0; index < lines.length; index++) {
-    const line = stripComment(lines[index]).replace(/\s+$/, '');
-    if (!line.trim()) continue;
-    const indent = line.length - line.trimStart().length;
-    const trimmed = line.slice(indent);
-    if (trimmed === '---' || trimmed === '...') continue;
-    tokens.push({ indent, text: trimmed });
-    // Block scalar contents (including blank lines) are text, not keys of the surrounding mapping. Skipping them
-    // here keeps later sibling rows visible instead of leaving the parser stuck at the scalar's first line.
-    if (/(?:^|:\s+|-\s+)[|>](?:[+-]?\d*|\d+[+-])$/.test(trimmed)) {
-      while (index + 1 < lines.length) {
-        const next = lines[index + 1];
-        if (!next.trim()) { index++; continue; }
-        const nextIndent = next.length - next.trimStart().length;
-        if (nextIndent <= indent) break;
-        index++;
+  let seenStart = false;
+  let seenContent = false;
+  let ended = false;
+  try {
+    for (let index = 0; index < lines.length; index++) {
+      const line = stripComment(lines[index]).replace(/\s+$/, '');
+      if (!line.trim()) continue;
+      if (line === '---') {
+        if (seenStart || seenContent || ended) unsupported();
+        seenStart = true;
+        continue;
+      }
+      if (line === '...') {
+        if (ended) unsupported();
+        ended = true;
+        continue;
+      }
+      if (ended) unsupported();
+      seenContent = true;
+      const indent = line.length - line.trimStart().length;
+      if (line.slice(0, indent).includes('\t')) unsupported();
+      const trimmed = line.slice(indent);
+      validateLine(trimmed);
+      const isBlockScalar = /(?:^|:\s+|-\s+)[|>](?:[+-]?\d*|\d+[+-])$/.test(trimmed);
+      if (isBlockScalar) {
+        const body = trimmed.startsWith('- ') ? trimmed.slice(2).trim() : trimmed;
+        const kv = splitKey(body);
+        if (!kv || ROUTE_BLOCK_SCALAR_KEYS.has(String(kv.key))) unsupported();
+      }
+      tokens.push({ indent, text: trimmed });
+      // Block scalar contents (including blank lines) are text, not keys of the surrounding mapping. Skipping them
+      // here keeps later sibling rows visible instead of leaving the parser stuck at the scalar's first line.
+      if (isBlockScalar) {
+        while (index + 1 < lines.length) {
+          const next = lines[index + 1];
+          if (!next.trim()) { index++; continue; }
+          const nextIndent = next.length - next.trimStart().length;
+          if (nextIndent <= indent) break;
+          index++;
+        }
       }
     }
+    if (!tokens.length) return null;
+    const [value, consumed] = parseBlock(tokens, 0, tokens[0].indent);
+    if (consumed !== tokens.length) unsupported();
+    return value;
+  } catch {
+    return null;
   }
-  if (!tokens.length) return null;
-  return parseBlock(tokens, 0, tokens[0].indent)[0];
 }
 
 function makeRoute(label, baseURL, api, port) {
@@ -180,10 +259,16 @@ function makeRoute(label, baseURL, api, port) {
   return { route: label, baseURL: value, ...routeGuardInfo(value, port, api) };
 }
 
+const DECL = Symbol('declaration');
+
 function addProviderDict(prefix, providers, port, out) {
-  if (!providers || typeof providers !== 'object' || Array.isArray(providers)) return;
+  if (providers === undefined || providers === null) return;
+  if (typeof providers !== 'object' || Array.isArray(providers)) unsupported();
   for (const [name, provider] of Object.entries(providers)) {
-    out.push(makeRoute(prefix + ':llm-pi-ai:' + name, provider?.baseURL, provider?.api, port));
+    if (!provider || typeof provider !== 'object' || Array.isArray(provider)) unsupported();
+    const route = makeRoute(prefix + ':llm-pi-ai:' + name, provider.baseURL, provider.api, port);
+    route[DECL] = { kind: 'pi-ai', provider: name, declaredBy: 'dict' };
+    out.push(route);
   }
 }
 
@@ -194,7 +279,11 @@ function addRow(row, prefix, port, out) {
   if (isAccountRoute(id)) return;
   if (id === 'llm-deepseek') { out.push(makeRoute(prefix + ':' + id, config.baseURL, 'anthropic-messages', port)); return; }
   if (id === 'llm-pi-ai') { addProviderDict(prefix, config.providers, port, out); return; }
-  if (isPiAiProviderRow(row)) out.push(makeRoute(prefix + ':' + id, config.baseURL, config.api, port));
+  if (isPiAiProviderRow(row)) {
+    const route = makeRoute(prefix + ':' + id, config.baseURL, config.api, port);
+    route[DECL] = { kind: 'pi-ai', provider: typeof config.provider === 'string' && config.provider ? config.provider : null, declaredBy: 'row' };
+    out.push(route);
+  }
 }
 
 function collectEntries(node, prefix, port, out) {
@@ -204,29 +293,65 @@ function collectEntries(node, prefix, port, out) {
   if (typeof node.id === 'string' && node.config && typeof node.config === 'object') addRow(node, prefix, port, out);
 }
 
+// File-local duplicate annotation (same rule as live routeSummary): the last declaration of a pi-ai provider key
+// wins. This cannot see other patch layers or bundles — the CLI only reads the profile patch it was given.
+function annotateDuplicates(routes) {
+  const groups = new Map();
+  for (const route of routes) {
+    const meta = route[DECL];
+    if (!meta || meta.kind !== 'pi-ai' || !meta.provider) continue;
+    const group = groups.get(meta.provider) ?? [];
+    group.push(route);
+    groups.set(meta.provider, group);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const effective = group[group.length - 1];
+    for (const route of group) {
+      const meta = route[DECL];
+      route.effective = route === effective;
+      route.shadowed = route !== effective;
+      route.declaredBy = meta.declaredBy;
+      route.provider = meta.provider;
+      if (route.shadowed) route.shadowedBy = effective.route;
+    }
+  }
+  for (const route of routes) delete route[DECL];
+}
+
 // Parse routes only from row configurations DSH actually routes through; legacy top-level `llm-deepseek:` keeps
-// the historical `dsh:<profile>` label used by the CLI and its tests.
+// the historical `dsh:<profile>` label used by the CLI and its tests. null means the patch is not understood;
+// [] is reserved for a valid patch that declares no routes (e.g. `[]`).
 export function dshPatchRoutes(text, profileLabel, port) {
   const doc = parseYaml(text);
+  if (doc === null) return null;
   const out = [];
-  if (Array.isArray(doc)) {
-    collectEntries(doc, profileLabel, port, out);
-  } else if (doc && typeof doc === 'object') {
-    for (const [key, value] of Object.entries(doc)) {
-      if (!value || typeof value !== 'object') continue;
-      if (key === 'insert') { collectEntries(value, profileLabel, port, out); continue; }
-      if (key === 'llm-deepseek' && Object.hasOwn(value, 'baseURL')) {
-        out.push(makeRoute(profileLabel, value.baseURL, 'anthropic-messages', port));
-      } else if (key === 'llm-pi-ai' && value.providers) {
-        addProviderDict(profileLabel, value.providers, port, out);
-      } else if (value.config && typeof value.config === 'object') {
-        addRow({ id: key, name: value.name, config: value.config }, profileLabel, port, out);
-      } else if (isPiAiProviderRow({ id: key, name: value.name, config: value })) {
-        addRow({ id: key, name: value.name, config: value }, profileLabel, port, out);
+  try {
+    if (Array.isArray(doc)) {
+      collectEntries(doc, profileLabel, port, out);
+    } else if (typeof doc === 'object') {
+      for (const [key, value] of Object.entries(doc)) {
+        if (!value || typeof value !== 'object') continue;
+        if (key === 'insert') { collectEntries(value, profileLabel, port, out); continue; }
+        if (key === 'llm-deepseek' && Object.hasOwn(value, 'baseURL')) {
+          out.push(makeRoute(profileLabel, value.baseURL, 'anthropic-messages', port));
+        } else if (key === 'llm-pi-ai' && value.providers) {
+          addProviderDict(profileLabel, value.providers, port, out);
+        } else if (value.config && typeof value.config === 'object') {
+          addRow({ id: key, name: value.name, config: value.config }, profileLabel, port, out);
+        } else if (isPiAiProviderRow({ id: key, name: value.name, config: value })) {
+          addRow({ id: key, name: value.name, config: value }, profileLabel, port, out);
+        }
       }
+    } else {
+      return null;
     }
+  } catch {
+    return null;
   }
   const unique = new Map();
   for (const route of out) unique.set(route.route, route);
-  return [...unique.values()];
+  const routes = [...unique.values()];
+  annotateDuplicates(routes);
+  return routes;
 }
