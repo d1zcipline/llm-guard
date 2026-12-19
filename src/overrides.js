@@ -67,6 +67,7 @@ export function routeGuardInfo(baseURL, port, api) {
   const protocol = apiProtocol(api);
   const guarded = !unsupported && guardedUrl(baseURL, port, protocol);
   const info = { protocol, guarded };
+  if (guarded) info.guardPort = parseGuardUrl(baseURL).port;
   if (!guarded && !unsupported && looksLikeGuardUrl(baseURL, port)) info.wrongPath = true;
   return info;
 }

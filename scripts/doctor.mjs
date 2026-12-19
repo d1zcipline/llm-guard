@@ -134,6 +134,7 @@ if (unverified) {
     configHash: cfg ? configHashOf(cfg) : null,
     accountRoutes,
     deepseekBaseUrl,
+    port,
   }));
 }
 
@@ -146,7 +147,7 @@ const summary = {
   routes: safeRoutes,
   accountRoutes,
   deepseekBaseUrl,
-  protected: protectedState(health, routes),
+  protected: protectedState(health, routes, port),
   findings,
 };
 const hasError = findings.some(f => f.severity === 'error');

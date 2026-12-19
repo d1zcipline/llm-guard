@@ -78,7 +78,7 @@ export async function guardStatus({ port, token, configs }) {
     routes,
     account: accountRoutes(configs),
     deepseekBaseUrl: Boolean(process.env.DEEPSEEK_BASE_URL),
-    protected: protectedState(health, routes),
+    protected: protectedState(health, routes, port),
   };
 }
 
@@ -124,7 +124,7 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null });
       const base = { configError, port, health: status.health, routes: status.routes, account: status.account, deepseekBaseUrl: status.deepseekBaseUrl, protected: status.protected };
       if (args.action === 'status') return base;
-      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError, configHash: cfg ? configHashOf(cfg) : null, accountRoutes: status.account, deepseekBaseUrl: status.deepseekBaseUrl }) };
+      return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError, configHash: cfg ? configHashOf(cfg) : null, accountRoutes: status.account, deepseekBaseUrl: status.deepseekBaseUrl, port }) };
     },
   };
 }

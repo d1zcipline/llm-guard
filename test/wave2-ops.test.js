@@ -10,7 +10,8 @@ import { once } from 'node:events';
 import { startServer } from '../src/server.js';
 import { loadConfig, configHashOf } from '../src/config.js';
 import { probeGuard, readJsonCapped } from '../src/probe.js';
-import { displayBaseURL } from '../src/doctor.js';
+import { displayBaseURL, doctorFindings, protectedState } from '../src/doctor.js';
+import { routeSummary } from '../src/overrides.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -145,4 +146,19 @@ test('doctor output strips credentials and query tokens from provider baseURLs',
   const parsed = JSON.parse(res.stdout);
   assert.equal(parsed.routes[0].baseURL, 'https://example.invalid/v1');
   assert.equal(displayBaseURL('https://user:' + passPart + '@example.test/a?x=' + tokenPart + '#frag'), 'https://example.test/a');
+});
+
+test('protected status only trusts a guard route on the probed port', () => {
+  const routes = routeSummary([{
+    id: 'llm-pi-ai',
+    config: { providers: { gw: { api: 'openai-completions', baseURL: 'http://127.0.0.1:8999/r/team/v1' } } },
+  }], 8787);
+  assert.equal(routes[0].guarded, true);
+  assert.equal(routes[0].guardPort, 8999);
+  const health = { guard: true, mode: 'mask', version: '2.7.0' };
+  assert.equal(protectedState(health, routes, 8787), false);
+  assert.equal(protectedState(health, routes, 8999), true);
+  const findings = doctorFindings({ health, cfg: { port: 8787, mode: 'mask' }, routes, port: 8787 });
+  assert.ok(findings.some(f => f.code === 'guard-port-mismatch' && f.severity === 'warn'));
+  assert.equal(findings.some(f => f.code === 'unprotected'), false);
 });

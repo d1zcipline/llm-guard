@@ -17,10 +17,11 @@ export function displayBaseURL(value) {
 // health: probeGuard result (null = nothing answers, {foreign} = unauthenticated, {guard,mode,version} = verified).
 // configHash: configHashOf(the file on disk) — differs from health.configHash when the file was edited after start.
 // accountRoutes/deepseekBaseUrl are the DeepSeek Account hazards: it must stay direct, so any override is an error.
-export function doctorFindings({ health, cfg, routes, configError, configHash, accountRoutes = [], deepseekBaseUrl = false }) {
+export function doctorFindings({ health, cfg, routes, configError, configHash, accountRoutes = [], deepseekBaseUrl = false, port = null }) {
   const findings = [];
   const knownRoutes = Array.isArray(routes) ? routes : null;
-  const guarded = (knownRoutes ?? []).filter(r => r.guarded);
+  const guardedHere = (knownRoutes ?? []).filter(r => r.guarded && (port == null || r.guardPort == null || r.guardPort === port));
+  const guardedElsewhere = (knownRoutes ?? []).filter(r => r.guarded && port != null && r.guardPort != null && r.guardPort !== port);
   const wrongPath = (knownRoutes ?? []).filter(r => r.wrongPath);
   if (configError) findings.push({ severity: 'error', code: 'config', message: String(configError) });
   if (!knownRoutes) findings.push({ severity: 'info', code: 'routes-unknown', message: 'configEditor unavailable; routes were not inspected' });
@@ -28,11 +29,15 @@ export function doctorFindings({ health, cfg, routes, configError, configHash, a
     findings.push({ severity: 'error', code: 'foreign-port', message: `port ${cfg?.port} answers but is not an authenticated llm-guard`, remedy: 'stop the foreign process or change port in config.json' });
   } else if (!health?.guard) {
     if (knownRoutes) {
-      if (guarded.length) findings.push({ severity: 'error', code: 'fail-closed', message: `${guarded.length} route(s) point at the guard but it is not running; protected requests fail`, remedy: 'enable the plugin or run make start, or remove the baseURL overrides' });
+      if (guardedHere.length) findings.push({ severity: 'error', code: 'fail-closed', message: `${guardedHere.length} route(s) point at the guard but it is not running; protected requests fail`, remedy: 'enable the plugin or run make start, or remove the baseURL overrides' });
+      else if (!wrongPath.length && guardedElsewhere.length) findings.push({ severity: 'warn', code: 'guard-port-mismatch', message: `guarded route(s) point at another guard port (${guardedElsewhere.map(r => r.guardPort).filter((v, i, a) => a.indexOf(v) === i).join(', ')}), while this check probed :${port}`, remedy: 'run doctor for the other guard port or point the route at this instance' });
       else if (!wrongPath.length) findings.push({ severity: 'info', code: 'stopped', message: 'guard is not running and no route points at it', remedy: 'enable the plugin to start protecting traffic' });
     }
   } else {
-    if (knownRoutes && !guarded.length && !wrongPath.length) findings.push({ severity: 'warn', code: 'unprotected', message: 'guard is running but no provider route points at it; traffic is NOT masked', remedy: 'Settings → Models → provider → Edit → Advanced settings → Base URL → the guard URL' });
+    if (knownRoutes && !guardedHere.length && !wrongPath.length) {
+      if (guardedElsewhere.length) findings.push({ severity: 'warn', code: 'guard-port-mismatch', message: `guarded route(s) point at another guard port (${guardedElsewhere.map(r => r.guardPort).filter((v, i, a) => a.indexOf(v) === i).join(', ')}), not at this verified instance on :${port}`, remedy: 'run doctor for the other guard port or point the route at this instance' });
+      else findings.push({ severity: 'warn', code: 'unprotected', message: 'guard is running but no provider route points at it; traffic is NOT masked', remedy: 'Settings → Models → provider → Edit → Advanced settings → Base URL → the guard URL' });
+    }
     if (health.mode === 'audit') findings.push({ severity: 'warn', code: 'audit-mode', message: 'guard runs in audit mode: traffic is logged but NOT masked', remedy: 'set mode=mask in config.json and restart the proxy' });
     if (cfg && health.mode !== cfg.mode) findings.push({ severity: 'error', code: 'mode-mismatch', message: `guard runs mode=${health.mode} but config asks mode=${cfg.mode}`, remedy: 'restart the guard with the configured mode' });
     // config.json is read once at startup: an edit that is not a mode change otherwise applies silently never.
@@ -100,7 +105,9 @@ export function accountFindings({ accountRoutes = [], deepseekBaseUrl = false } 
 }
 
 // The one state worth calling "protected": a verified mask-mode guard behind at least one provider route.
-export function protectedState(health, routes) {
+// When the probed port is supplied, a route to another guard instance cannot borrow this instance's health.
+export function protectedState(health, routes, port = null) {
   if (routes === null || routes === undefined) return null;
-  return health?.guard === true && health.mode === 'mask' && routes.some(r => r.guarded);
+  const guardedHere = routes.filter(r => r.guarded && (port == null || r.guardPort == null || r.guardPort === port));
+  return health?.guard === true && health.mode === 'mask' && guardedHere.length > 0;
 }
