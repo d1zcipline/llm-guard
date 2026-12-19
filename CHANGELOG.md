@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-12-19
+
 ### Changed
 - **DSH-совместимость**: блок `engines.dsh` удалён из [package.json](package.json); `@deepseek-ai` peerDependencies не добавлялись. Раньше каждая новая версия DSH требовала подъёма диапазона, а при несовпадении DSH отказывал бандлу целиком (`incompatible-version`) — пропадали строка плагина, инструмент `llm_guard`, skill `llm-guard-setup` и страница настроек. Теперь бандл грузится на любой версии DSH, а DSH-интеграция изолирована в [src/dsh-compat.js](src/dsh-compat.js).
 
