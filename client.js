@@ -33,6 +33,11 @@ window.__ModuleLoader__.load({
       refused: 'Write refused by the Host; the previous value stands.',
       unavailable: 'The settings form is unavailable in this profile.',
       loading: 'Loading…',
+      liveTitle: 'Live status',
+      liveChecking: 'Checking the local guard…',
+      liveUp: 'Guard is running',
+      liveDown: 'Guard is unreachable on this port',
+      liveHint: 'Public health only (mode/version); no token or secret values.',
     };
     const ru = {
       title: 'LLM guard',
@@ -62,6 +67,11 @@ window.__ModuleLoader__.load({
       refused: 'Host отклонил запись; прежнее значение сохранено.',
       unavailable: 'Форма настроек недоступна в этом профиле.',
       loading: 'Загрузка…',
+      liveTitle: 'Статус',
+      liveChecking: 'Проверяю локальный guard…',
+      liveUp: 'Guard запущен',
+      liveDown: 'Guard недоступен на этом порту',
+      liveHint: 'Только публичный health (mode/version); без токена и значений секретов.',
     };
 
     const css = `
@@ -89,8 +99,20 @@ window.__ModuleLoader__.load({
       const [copyNote, setCopyNote] = useState(null);
       const [busy, setBusy] = useState(false);
       const [guardPort, setGuardPort] = useState('8787');
+      const [live, setLive] = useState({ status: 'checking' });
       const guardUrl = 'http://127.0.0.1:' + (guardPort.trim() || '8787');
       useEffect(() => { setDraft(current); }, [current]);
+      useEffect(() => {
+        let cancelled = false;
+        const port = guardPort.trim() || '8787';
+        if (typeof fetch !== 'function') { setLive({ status: 'down' }); return () => { cancelled = true; }; }
+        setLive({ status: 'checking' });
+        fetch('http://127.0.0.1:' + port + '/', { cache: 'no-store' })
+          .then(res => res.json())
+          .then(body => { if (!cancelled) setLive(body?.guard === 'llm-guard' ? { status: 'up', mode: body.mode, version: body.version } : { status: 'down' }); })
+          .catch(() => { if (!cancelled) setLive({ status: 'down' }); });
+        return () => { cancelled = true; };
+      }, [guardPort]);
       const copy = async url => {
         try {
           await navigator.clipboard.writeText(url);
@@ -123,6 +145,12 @@ window.__ModuleLoader__.load({
             h('button', { className: 'lg-btn lg-btn-ghost', title: guardUrl, onClick: () => copy(guardUrl) }, t('copyAnthropic')),
             h('button', { className: 'lg-btn lg-btn-ghost', title: guardUrl + '/v1', onClick: () => copy(guardUrl + '/v1') }, t('copyOpenai')),
             copyNote ? h('span', { className: 'lg-cap', role: 'status' }, copyNote) : null)),
+        h('div', { className: 'lg-card' },
+          h('div', { className: 'lg-h' }, t('liveTitle')),
+          h('div', { className: 'lg-dim', role: 'status' },
+            live.status === 'up' ? t('liveUp') + ' · mode=' + live.mode + ' · ' + live.version
+              : live.status === 'checking' ? t('liveChecking') : t('liveDown')),
+          h('div', { className: 'lg-cap' }, t('liveHint'))),
         h('div', { className: 'lg-card' },
           h('div', { className: 'lg-h' }, t('warnTitle')),
           h('ul', { className: 'lg-list lg-dim' },

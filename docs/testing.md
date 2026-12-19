@@ -6,6 +6,7 @@
 - detect.test.js — правила, vault, энтропия, allowlist, приоритеты. FP-проверка ручная (корпуса в репозитории нет).
 - detect-hardening.test.js — Unicode (NFKC/Cf), ReDoS-гейты, Aho-Corasick-производительность, коллизии placeholder (через `_newId`-шов), кэш allowlist, warning'и secretFiles.
 - vault-random-id.test.js — случайные id placeholder: уникальность между vault, стабильность внутри, отказ от sha256-детерминизма, рестарт забывает, roundtrip.
+- client.test.js — vm-загрузка `client.js`: деградация без UI-сервисов, регистрация слотов, сохранение configPath и копирование URL с введённым портом.
 - mask.test.js — round-trip обоих протоколов, JSON-экранирование, непокрытые поля.
 - mask-sse-hardening.test.js — расширенное покрытие полей (tools/functions/metadata/...), finish_reason без delta, usage в одном кадре, tool_call id/name, умный holdback.
 - sse.test.js — split-chunk (1 символ), порядок stop/finish, thinking/input_json_delta.

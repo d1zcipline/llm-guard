@@ -162,3 +162,47 @@ test('protected status only trusts a guard route on the probed port', () => {
   assert.ok(findings.some(f => f.code === 'guard-port-mismatch' && f.severity === 'warn'));
   assert.equal(findings.some(f => f.code === 'unprotected'), false);
 });
+
+test('public health exposes a loopback CORS header for the DSH settings page', async () => {
+  const proxy = await startServer(cfgFor({ base: 'http://127.0.0.1:1' }), { tokenFile: tmpPath('token') });
+  try {
+    const origin = 'http://127.0.0.1:49213';
+    const header = await new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port: proxy.port, path: '/', headers: { origin } }, res => {
+        res.resume();
+        res.on('end', () => resolve(res.headers['access-control-allow-origin']));
+      });
+      req.on('error', reject);
+    });
+    assert.equal(header, origin);
+  } finally {
+    proxy.server.closeAllConnections?.();
+    await proxy.close();
+  }
+});
+
+test('hot reload applies safe fields, updates health hash, and refuses mode/port changes', async () => {
+  const base = cfgFor({ base: 'http://127.0.0.1:1' });
+  const proxy = await startServer(base, { tokenFile: tmpPath('token') });
+  try {
+    const before = (await (await fetch('http://127.0.0.1:' + proxy.port + '/')).json()).configHash;
+    const safe = { ...base, maxBodyBytes: 1024 * 1024, allowlist: ['EXAMPLE'], upstreamTimeoutMs: 1234 };
+    const applied = proxy.reload(safe);
+    assert.equal(applied.ok, true);
+    assert.ok(applied.applied.includes('maxBodyBytes'));
+    const health = await (await fetch('http://127.0.0.1:' + proxy.port + '/')).json();
+    assert.notEqual(health.configHash, before);
+    assert.equal(health.mode, 'mask');
+    const refusedMode = proxy.reload({ ...safe, mode: 'audit' });
+    assert.equal(refusedMode.ok, false);
+    assert.deepEqual(refusedMode.blockers, ['mode']);
+    const refusedPort = proxy.reload({ ...safe, port: proxy.port + 1 });
+    assert.equal(refusedPort.ok, false);
+    assert.ok(refusedPort.blockers.includes('port'));
+    const unchanged = await (await fetch('http://127.0.0.1:' + proxy.port + '/')).json();
+    assert.equal(unchanged.mode, 'mask');
+  } finally {
+    proxy.server.closeAllConnections?.();
+    await proxy.close();
+  }
+});

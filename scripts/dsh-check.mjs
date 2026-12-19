@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -68,7 +69,41 @@ if (!installDir) {
   }
 }
 
-// These are the seams the bundle uses; their disappearance is a diagnostic signal, not a gate.
+// Read a file from the installed DSH package. In Desktop the package lives inside app.asar, which plain Node cannot
+// traverse; in that case re-read through the Electron runtime when it is available. Missing/unreadable is a warn,
+// never a fake success.
+function readDshFile(pkgName, relPath) {
+  const base = path.resolve(installDir, '..');
+  const file = path.join(base, pkgName, relPath);
+  try { if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8'); } catch { /* try ASAR-aware runtime */ }
+  const exe = process.env.DSH_NODE_EXECUTABLE;
+  if (!exe) return null;
+  try {
+    const read = "const fs=require('fs');process.stdout.write(fs.readFileSync(process.argv[1],'utf8'))";
+    const res = spawnSync(exe, ['-e', read, file], { encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    if (res.status === 0 && res.stdout) return res.stdout;
+  } catch { /* unavailable runtime */ }
+  return null;
+}
+
+if (installDir) {
+  const apiSpecs = [
+    ['tools.register', 'dsh-tools', 'src/index.ts', /register\s*\(\s*tool\s*:/],
+    ['skills.register', 'dsh-skill', 'src/index.ts', /register\s*\(\s*skill\s*:/],
+    ['configEditor.configuration', 'dsh-config-editor', 'src/index.ts', /configuration\s*\(\s*\)\s*:/],
+    ['configEditor.edit', 'dsh-config-editor', 'src/index.ts', /async\s+edit\s*\(/],
+  ];
+  let probed = 0;
+  for (const [name, pkgName, relPath, pattern] of apiSpecs) {
+    const text = readDshFile(pkgName, relPath);
+    if (text === null) continue;
+    probed++;
+    add('dsh api ' + name, pattern.test(text) ? 'ok' : 'error', pattern.test(text) ? 'present (' + pkgName + ')' : 'missing in installed ' + pkgName + ' — adapter may need updating');
+  }
+  if (!probed) add('dsh api probe', 'warn', 'installed DSH API sources are not readable; only bundle self-check was performed');
+}
+
+// These are the seams the bundle uses; this is a static bundle self-check, not a live DSH API probe.
 let indexText = '';
 try { indexText = fs.readFileSync(path.join(repoRoot, 'index.js'), 'utf8'); } catch {}
 let compatText = '';
@@ -77,7 +112,7 @@ const indexSurfaces = ['tools.register', 'skills.register', 'configEditor', 'Con
 for (const needle of indexSurfaces) {
   // The adapter may own a surface while index.js keeps only the lifecycle: either file counts.
   const where = indexText.includes(needle) ? 'index.js' : compatText.includes(needle) ? 'src/dsh-compat.js' : null;
-  add('surface bundle ' + needle, where ? 'ok' : 'warn', where ? 'present (' + where + ')' : 'absent');
+  add('bundle reference ' + needle, where ? 'ok' : 'warn', where ? 'present (' + where + ') — static self-check' : 'absent');
 }
 const inject = pkg.dsh?.client?.inject;
 const injectPresent = Array.isArray(inject) && inject.length > 0;

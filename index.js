@@ -6,6 +6,8 @@ import { loadConfig, guardTokenPath, readGuardToken } from './src/config.js';
 import { doctorFindings, configHashOf, protectedState } from './src/doctor.js';
 export { doctorFindings, configHashOf } from './src/doctor.js';
 import { routeSummary, accountRoutes, applyOverrides, removeOverrides } from './src/overrides.js';
+import { summarizeAudit } from './src/stats.js';
+import { loadPiAiCatalog } from './src/pi-ai-catalog.js';
 import { probeGuard, probeGuardWithRetry } from './src/probe.js';
 export { routeSummary, overridePlan } from './src/overrides.js';
 import { startServer } from './src/server.js';
@@ -18,6 +20,7 @@ const ownVersion = JSON.parse(readFileSync(path.join(packageDir, 'package.json')
 export const Config = z.object({ configPath: z.string().volatile() });
 
 const WATCHDOG_INTERVAL_MS = 30000;
+let catalogProtocols = null;
 
 // The token file is runtime state: a missing/corrupt file means "cannot authenticate", never a crash.
 function resolveTokenFile() {
@@ -70,9 +73,9 @@ export function initConfig(configPath) {
 }
 
 // token null/absent -> health null (nothing can be verified); the caller resolves the token file.
-export async function guardStatus({ port, token, configs }) {
+export async function guardStatus({ port, token, configs, catalog = null }) {
   const health = await probeGuard(port, token);
-  const routes = routeSummary(configs, port);
+  const routes = routeSummary(configs, port, catalog);
   return {
     health,
     routes,
@@ -86,11 +89,11 @@ export async function guardStatus({ port, token, configs }) {
 export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEditor, stateFile }) {
   return {
     name: 'llm_guard',
-    description: 'Inspect and set up the local llm-guard secret-masking proxy. action=status: running guard health and which provider routes point at it. action=doctor: the same plus findings with remedies (unprotected traffic, fail-closed overrides, mode mismatch, config problems). action=init-config: create config.json from the bundled example; never overwrites an existing file. action=apply-overrides / remove-overrides: point provider route Base URLs at the guard, or restore the saved previous values, through the profile config editor; call these only when the user explicitly asked to change routing.',
+    description: 'Inspect and set up the local llm-guard secret-masking proxy. action=status: running guard health and which provider routes point at it. action=doctor: the same plus findings with remedies (unprotected traffic, fail-closed overrides, mode mismatch, config problems). action=stats: metadata-only audit summary (requests, detections by type, rejections, streams, aborts, vault markers); no secret values. action=init-config: create config.json from the bundled example; never overwrites an existing file. action=apply-overrides / remove-overrides: point provider route Base URLs at the guard, or restore the saved previous values, through the profile config editor; call these only when the user explicitly asked to change routing.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'doctor', 'init-config', 'apply-overrides', 'remove-overrides'], description: 'Operation to perform.' },
+        action: { type: 'string', enum: ['status', 'doctor', 'stats', 'init-config', 'apply-overrides', 'remove-overrides'], description: 'Operation to perform.' },
         configPath: { type: 'string', description: 'Guard config.json path; relative paths resolve from the llm-guard package directory. Omit for the plugin row configPath or the package default.' },
         routes: { type: 'array', items: { type: 'string' }, description: 'Route ids for apply-overrides: llm-deepseek, llm-pi-ai:<provider>, or a pi-ai provider-row id. Omit for all configurable routes; guarded routes and unknown protocols are skipped.' },
       },
@@ -111,17 +114,21 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       let cfg = null;
       let configError = null;
       try { cfg = loadPluginConfig(resolveConfigPath(cfgPath)); } catch (e) { configError = e.message; }
+      if (args.action === 'stats') {
+        if (configError) return { configError };
+        return summarizeAudit(cfg.auditFile);
+      }
       if (args.action === 'apply-overrides' || args.action === 'remove-overrides') {
         const editor = getEditor?.();
         if (!editor) return { error: 'config editor unavailable in this profile; change Base URL in Settings → Models manually' };
         if (configError) return { error: configError };
         try {
-          if (args.action === 'apply-overrides') return await applyOverrides({ editor, configs: readConfigs?.() ?? [], port: cfg.port, routes: args.routes, stateFile });
+          if (args.action === 'apply-overrides') return await applyOverrides({ editor, configs: readConfigs?.() ?? [], port: cfg.port, routes: args.routes, stateFile, catalog: catalogProtocols });
           return await removeOverrides({ editor, stateFile });
         } catch (e) { return { error: e.message }; }
       }
       const port = cfg?.port ?? 8787;
-      const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null });
+      const status = await guardStatus({ port, token: readToken(tokenFile), configs: readConfigs?.() ?? null, catalog: catalogProtocols });
       const base = { configError, port, health: status.health, routes: status.routes, account: status.account, deepseekBaseUrl: status.deepseekBaseUrl, protected: status.protected };
       if (args.action === 'status') return base;
       return { ...base, findings: doctorFindings({ health: status.health, cfg, routes: status.routes, configError, configHash: cfg ? configHashOf(cfg) : null, accountRoutes: status.account, deepseekBaseUrl: status.deepseekBaseUrl, port }) };
@@ -182,9 +189,11 @@ export function rowConfig(config, logger) {
 
 export async function apply(ctx, config = {}) {
   const logger = ctx.logger('llm-guard');
+  catalogProtocols = await loadPiAiCatalog();
   const row = rowConfig(config, logger);
   await ctx.effect(async () => {
-    const cfg = loadPluginConfig(resolveConfigPath(configPathOf(row)));
+    const configPath = resolveConfigPath(configPathOf(row));
+    const cfg = loadPluginConfig(configPath);
     // port:0 listens on an ephemeral port the baseURL override cannot know: the plugin would be green but bypassed (P2-14).
     if (cfg.port === 0) throw new Error('llm-guard: config port 0 is not supported by the plugin; the baseURL override needs a fixed port - set port in config.json');
     const tokenFile = resolveTokenFile();
@@ -203,7 +212,7 @@ export async function apply(ctx, config = {}) {
     }
     let started;
     try {
-      started = await startServer(cfg, { tokenFile });
+      started = await startServer(cfg, { tokenFile, watchConfig: configPath });
     } catch (e) {
       // Lost the bind race to a guard that appeared meanwhile: reusing it is safer than failing activation (P2-3).
       if (e?.code !== 'EADDRINUSE') throw e;
@@ -232,7 +241,7 @@ export async function apply(ctx, config = {}) {
   // DEEPSEEK_BASE_URL is not an option: it also moves the Account route, so the plugin never sets or recommends it.
   try {
     const cfg = loadPluginConfig(resolveConfigPath(configPathOf(row)));
-    const routes = routeSummary(readRowConfigs(ctx), cfg.port);
+    const routes = routeSummary(readRowConfigs(ctx), cfg.port, catalogProtocols);
     if (routes?.length && !routes.some(r => r.guarded)) {
       logger.warn('llm-guard is running on 127.0.0.1:%d but no provider route points at it; API traffic is NOT masked', cfg.port);
     }

@@ -7,7 +7,7 @@ import { maskOpenAIRequest, maskAnthropicRequest, restoreOpenAIResponse, restore
 import { restoreText } from './detect.js';
 import { SseRewriter } from './sse.js';
 import { Audit } from './audit.js';
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync, watchFile, unwatchFile } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -214,7 +214,7 @@ function writeFrame(res, data, { signal, stallMs } = {}) {
 export async function startServer(cfg, opts = {}) {
   cfg = normalizeConfig(cfg);
   // The hash identifies the config file the doctor compares against; CLI --port/--audit-file are runtime overrides.
-  const healthConfigHash = opts.configHash ?? configHashOf(cfg);
+  let healthConfigHash = opts.configHash ?? configHashOf(cfg);
   // A forged local health cannot mimic this instance without the 0600 token file (P2-4).
   const guardToken = ensureGuardToken(opts.tokenFile ?? guardTokenPath);
   const vault = opts.vault ?? new Vault();
@@ -425,7 +425,9 @@ export async function startServer(cfg, opts = {}) {
         // A2 challenge-response: the caller proves it read the same token file; only the HMAC proof is returned.
         const challenge = req.headers['x-guard-challenge'];
         if (typeof challenge === 'string' && GUARD_CHALLENGE_RE.test(challenge)) body.authProof = guardAuthProof(guardToken, challenge);
-        return json(res, 200, body);
+        // Public health is safe to read from a loopback DSH UI; Host/Origin checks already rejected non-loopback callers.
+        const cors = req.headers.origin ? { 'access-control-allow-origin': req.headers.origin, vary: 'Origin' } : {};
+        return json(res, 200, body, cors);
       }
       // '/r/<name>/...' selects a named upstream; the remainder is the ordinary API surface.
       let route = null;
@@ -536,7 +538,33 @@ export async function startServer(cfg, opts = {}) {
   server.requestTimeout = 60000;
   server.keepAliveTimeout = 5000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(cfg.port ?? 8787, '127.0.0.1', resolve); });
-  return { server, port: server.address().port, vault, close: () => new Promise(r => { server.close(r); server.closeAllConnections?.(); }) };
+  // Hot-reload only settings that do not invalidate the listener or the in-memory vault. Anything else keeps the
+  // previous config and is reported as restartRequired; doctor sees config-drift until the operator restarts.
+  const HOT_KEYS = ['allowlist', 'enableEntropy', 'blockTypes', 'maxBodyBytes', 'maxResponseBytes', 'upstreamTimeoutMs', 'bodyTimeoutMs', 'maxConcurrentRequests', 'maxInFlightBytes', 'upstreams', 'routes'];
+  function reload(nextCfg) {
+    let validated;
+    try { validated = normalizeConfig(nextCfg); } catch (e) { return { ok: false, error: e?.message ?? String(e) }; }
+    const blockers = [];
+    if (validated.port !== cfg.port) blockers.push('port');
+    if (validated.mode !== cfg.mode) blockers.push('mode');
+    if (validated.auditFile !== cfg.auditFile) blockers.push('auditFile');
+    if (JSON.stringify(validated.secretFiles ?? []) !== JSON.stringify(cfg.secretFiles ?? [])) blockers.push('secretFiles');
+    if (blockers.length) return { ok: false, restartRequired: true, blockers };
+    for (const key of HOT_KEYS) cfg[key] = validated[key];
+    healthConfigHash = configHashOf(validated);
+    return { ok: true, applied: HOT_KEYS.slice() };
+  }
+  let configWatcher = null;
+  if (opts.watchConfig) {
+    configWatcher = () => { try { reload(loadConfig(opts.watchConfig)); } catch { /* invalid/mid-write: keep the running config */ } };
+    watchFile(opts.watchConfig, { persistent: false, interval: 500 }, configWatcher);
+  }
+  const close = () => new Promise(r => {
+    if (configWatcher) { unwatchFile(opts.watchConfig, configWatcher); configWatcher = null; }
+    server.close(r);
+    server.closeAllConnections?.();
+  });
+  return { server, port: server.address().port, vault, reload, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -562,6 +590,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const configHash = configHashOf(cfg);
   if (port !== undefined) cfg.port = port;
   if (auditFile !== undefined) cfg.auditFile = path.resolve(auditFile);
-  const { port: bound } = await startServer(cfg, { configHash });
+  const watchConfig = port === undefined && auditFile === undefined ? file : undefined;
+  const { port: bound } = await startServer(cfg, { configHash, ...(watchConfig ? { watchConfig } : {}) });
   process.stdout.write(`llm-guard listening on 127.0.0.1:${bound} mode=${cfg.mode}\n`);
 }

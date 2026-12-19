@@ -23,7 +23,7 @@
 - Нельзя эмитить SSE delta после `content_block_stop` / `finish_reason` (порядок протокола).
 - Энтропия по умолчанию выключена (`enableEntropy=false`): не включать без причины — ложные срабатывания на легитимном контенте.
 - Не трогать профиль DSH (`~/.dsh`) без явной просьбы пользователя.
-- `config.json` читается один раз: правка требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Health отдаёт `configHash` — fingerprint нормализованного конфига (не секрет), по нему `make doctor` показывает `config-drift`.
+- `config.json`: безопасные поля (allowlist, blockTypes, enableEntropy, лимиты, upstreams, routes) применяются горячим reload с сохранением vault; смена mode/port/auditFile/secretFiles требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Health отдаёт `configHash` — fingerprint нормализованного конфига (не секрет), по нему `make doctor` показывает `config-drift`.
 
 ## Границы задачи
 - Правь только файлы заявленного модуля; нужно вне модуля — остановись и спроси.

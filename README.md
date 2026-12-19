@@ -14,7 +14,7 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 - [INSTALL.md](INSTALL.md) — короткий путь установки для DSH.
 - [docs/DETAIL.md](docs/DETAIL.md) — feature-картинка страницы бандла в DSH (русская версия: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 - [commands/](commands/) — процедуры с критерием приёмки: add-rule, canary-run, review-diff.
-- [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/init-config/apply-overrides/remove-overrides).
+- [docs/skill-setup.md](docs/skill-setup.md) — skill `llm-guard-setup` для агента; инструмент `llm_guard` (status/doctor/stats/init-config/apply-overrides/remove-overrides).
 - [CHANGELOG.md](CHANGELOG.md) — история релизов (Keep a Changelog, SemVer).
 
 ## Совместимость с DSH
@@ -34,7 +34,7 @@ Node ≥ 22, ESM. Прокси zero-dep (node builtins); единственна�
 3. **Маршруты:** Settings → Models → провайдер → Edit → Advanced settings → Base URL (ru: Настройки → Модели → … → Дополнительные настройки → Базовый URL): Anthropic-протокол → `http://127.0.0.1:8787`, OpenAI-совместимый → `http://127.0.0.1:8787/v1` (api `openai-completions`). DSH сам пишет это в patch профиля (строки `llm-deepseek` и `llm-pi-ai`) — профильные файлы руками не редактируйте. Ключи DSH подставляет сам, прокси пробрасывает их upstream. OAuth-маршруты (аккаунт-провайдеры) через прокси не идут.
 4. **Проверка:** `make doctor` — один диагноз (конфиг, health, маршруты, находки с рецептами); `make canary` — доказывает маскирование и restore на обоих протоколах без ключей; `make health` — только «прокси жив». Живой canary через реального провайдера — `commands/canary-run.md`. На странице плагина есть поле порта (вводится вручную, по умолчанию 8787 — сверьте с `config.port`) и кнопки «Скопировать Base URL» для обоих протоколов.
 
-После успешной активации (когда `config.json` уже есть) агенту в новой сессии доступны инструмент `llm_guard` (status/doctor/init-config/apply-overrides/remove-overrides) и skill `llm-guard-setup` — настройка без чтения исходников; override маршрутов автоматизируется только по явной просьбе. Прокси, запущенный плагином, поднимается вместе с DSH и гасится при выгрузке; переиспользованный ручной экземпляр не гасится, а только проверяется watchdog; reuse возможен только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Смена config.json требует рестарта прокси (vault очищается, старые placeholder'ы не восстановятся). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
+После успешной активации (когда `config.json` уже есть) агенту в новой сессии доступны инструмент `llm_guard` (status/doctor/stats/init-config/apply-overrides/remove-overrides) и skill `llm-guard-setup` — настройка без чтения исходников; override маршрутов автоматизируется только по явной просьбе. Прокси, запущенный плагином, поднимается вместе с DSH и гасится при выгрузке; переиспользованный ручной экземпляр не гасится, а только проверяется watchdog; reuse возможен только после challenge-response аутентификации (`docs/security.md`). Выключенный плагин + оставленный baseURL-override = запросы падают (fail-closed) — держите ручной экземпляр или уберите override. Безопасные поля config.json (allowlist, blockTypes, enableEntropy, лимиты/таймауты, upstreams, routes) применяются горячим reload с сохранением vault; смена mode, port, auditFile или secretFiles требует рестарта прокси (vault очищается). Защита best-effort: passthrough-маршруты (`/v1/files*`, `/v1/tools/*`), кодированные и семантические секреты не сканируются — границы в `docs/security.md`. Подробности — `docs/operations.md`. Fallback: убрать override у маршрута → он снова прямой; переключение модели в пикере — мгновенно.
 
 ### Вручную (Rex/любой терминал)
 `cp config.example.json config.json`, задайте свои `upstreams.*.baseURL`, затем:
@@ -51,7 +51,7 @@ make clean            # сносит test/.tmp (per-run конфиги и mock-�
 Ручной экземпляр переживает перезапуск DSH и должен работать во время защищённых сессий.
 
 ## config.json — минимум
-Шаблон — `config.example.json`; локальный `config.json` в .gitignore. Конфиг читается один раз при старте: правка требует перезапуска прокси (он очищает vault); невалидный конфиг → ошибка старта.
+Шаблон — `config.example.json`; локальный `config.json` в .gitignore. Безопасные поля конфига перечитываются горячим reload при изменении файла (vault сохраняется); mode/port/auditFile/secretFiles требуют перезапуска прокси (он очищает vault); невалидный конфиг → ошибка старта.
 - `port` (8787), `mode` — `mask` (по умолчанию, fail-closed) | `audit` (только лог, трафик не меняется).
 - `upstreams.openai/anthropic.baseURL` — реальные endpoint'ы; `upstreams.tools.baseURL` — обязателен для `/v1/tools/*` (без него 403).
 - `secretFiles` — файлы секретов пользователя (.env/ini/raw); читает только сам прокси, агент их не читает.

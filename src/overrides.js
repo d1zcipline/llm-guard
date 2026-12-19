@@ -62,9 +62,9 @@ export function isUnsupportedApi(api) {
 }
 
 // Shared route annotation for routeSummary and the profile-patch reader (doctor CLI).
-export function routeGuardInfo(baseURL, port, api) {
-  const unsupported = isUnsupportedApi(api);
-  const protocol = apiProtocol(api);
+export function routeGuardInfo(baseURL, port, api, catalogProtocol = null) {
+  const unsupported = isUnsupportedApi(api) || catalogProtocol === 'unsupported' || catalogProtocol === 'mixed';
+  const protocol = apiProtocol(api) ?? (catalogProtocol === 'anthropic' ? 'anthropic' : catalogProtocol === 'openai' ? 'openai' : null);
   const guarded = !unsupported && guardedUrl(baseURL, port, protocol);
   const info = { protocol, guarded };
   if (guarded) info.guardPort = parseGuardUrl(baseURL).port;
@@ -101,7 +101,7 @@ export function accountRoutes(configs) {
 }
 
 // Which provider routes point at the guard. configs: live row configs [{id, config, override}].
-export function routeSummary(configs, port) {
+export function routeSummary(configs, port, catalog = null) {
   if (configs == null) return null;
   const routes = [];
   for (const row of configs) {
@@ -115,13 +115,15 @@ export function routeSummary(configs, port) {
     if (id === 'llm-pi-ai') {
       for (const [name, p] of Object.entries(config?.providers ?? {})) {
         const baseURL = p?.baseURL ?? null;
-        routes.push({ route: `${id}:${name}`, baseURL, ...routeGuardInfo(baseURL, port, p?.api) });
+        const cat = p?.api ? null : catalog?.[name] ?? null;
+        routes.push({ route: `${id}:${name}`, baseURL, ...routeGuardInfo(baseURL, port, p?.api, cat) });
       }
       continue;
     }
     if (isPiAiProviderRow(row)) {
       const baseURL = config?.baseURL ?? null;
-      routes.push({ route: id, baseURL, ...routeGuardInfo(baseURL, port, config?.api) });
+      const cat = config?.api ? null : catalog?.[config?.provider] ?? null;
+      routes.push({ route: id, baseURL, ...routeGuardInfo(baseURL, port, config?.api, cat) });
     }
   }
   return routes;
@@ -132,7 +134,7 @@ function unsupportedReason(api) {
 }
 
 // Pure plan of what apply-overrides would change; guarded routes and unknown protocols are skipped, never guessed.
-export function overridePlan(configs, port, routes) {
+export function overridePlan(configs, port, routes, catalog = null) {
   const root = `http://127.0.0.1:${port}`;
   const want = routes ? new Set(routes) : null;
   const plan = [];
@@ -152,7 +154,13 @@ export function overridePlan(configs, port, routes) {
         const route = `${id}:${name}`;
         if (want && !want.has(route)) continue;
         if (isUnsupportedApi(p?.api)) { plan.push({ route, skip: unsupportedReason(p.api) }); continue; }
-        const protocol = apiProtocol(p?.api);
+        let protocol = apiProtocol(p?.api);
+        const cat = p?.api ? null : catalog?.[name] ?? null;
+        if (!protocol && !p?.api) {
+          if (cat === 'anthropic' || cat === 'openai') protocol = cat;
+          else if (cat === 'mixed') { plan.push({ route, skip: 'catalog models use multiple protocols; set api explicitly or configure routes.<name>' }); continue; }
+          else if (cat === 'unsupported') { plan.push({ route, skip: 'catalog provider uses a protocol the guard does not serve' }); continue; }
+        }
         if (!protocol) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
         const url = protocol === 'anthropic' ? root : `${root}/v1`;
         const previous = p?.baseURL ?? null;
@@ -165,7 +173,13 @@ export function overridePlan(configs, port, routes) {
     if (isPiAiProviderRow(row)) {
       if (want && !want.has(id)) continue;
       if (isUnsupportedApi(config?.api)) { plan.push({ route: id, skip: unsupportedReason(config.api) }); continue; }
-      const protocol = apiProtocol(config?.api);
+      let protocol = apiProtocol(config?.api);
+      const cat = config?.api ? null : catalog?.[config?.provider] ?? null;
+      if (!protocol && !config?.api) {
+        if (cat === 'anthropic' || cat === 'openai') protocol = cat;
+        else if (cat === 'mixed') { plan.push({ route: id, skip: 'catalog models use multiple protocols; set api explicitly or configure routes.<name>' }); continue; }
+        else if (cat === 'unsupported') { plan.push({ route: id, skip: 'catalog provider uses a protocol the guard does not serve' }); continue; }
+      }
       if (!protocol) { plan.push({ route: id, skip: 'api missing or unsupported; set api explicitly' }); continue; }
       const url = protocol === 'anthropic' ? root : `${root}/v1`;
       const previous = config?.baseURL ?? null;
@@ -206,8 +220,8 @@ function writeState(file, state) {
 
 // Point the planned routes at the guard through the profile config editor, saving previous values for restore.
 // State is written before the edits so a failed edit still leaves a restore path.
-export async function applyOverrides({ editor, configs, port, routes, stateFile }) {
-  const plan = overridePlan(configs, port, routes);
+export async function applyOverrides({ editor, configs, port, routes, stateFile, catalog = null }) {
+  const plan = overridePlan(configs, port, routes, catalog);
   const skipped = plan.filter(p => p.skip);
   const changes = plan.filter(p => !p.skip);
   if (!changes.length) return { applied: [], skipped };
