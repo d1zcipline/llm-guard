@@ -181,6 +181,30 @@ test('public health exposes a loopback CORS header for the DSH settings page', a
   }
 });
 
+test('public health accepts the DSH desktop WebView origin and still rejects a foreign one', async () => {
+  const proxy = await startServer(cfgFor({ base: 'http://127.0.0.1:1' }), { tokenFile: tmpPath('token') });
+  const get = (origin) => new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port: proxy.port, path: '/', headers: { origin } }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', d => { body += d; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+  });
+  try {
+    const app = await get('dsh-app://app');
+    assert.equal(app.status, 200);
+    assert.equal(app.headers['access-control-allow-origin'], 'dsh-app://app');
+    assert.equal(JSON.parse(app.body).guard, 'llm-guard');
+    assert.equal((await get('http://evil.example')).status, 403);
+    assert.equal((await get('dsh-app://app.evil')).status, 403);
+  } finally {
+    proxy.server.closeAllConnections?.();
+    await proxy.close();
+  }
+});
+
 test('hot reload applies safe fields, updates health hash, and refuses mode/port changes', async () => {
   const base = cfgFor({ base: 'http://127.0.0.1:1' });
   const proxy = await startServer(base, { tokenFile: tmpPath('token') });

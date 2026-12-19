@@ -32,6 +32,8 @@ function hostAllowed(req) {
   return req.headers.host ? loopbackValue(req.headers.host) : true;
 }
 function originAllowed(origin) {
+  // The DSH desktop WebView serves the UI from the dsh-app://app scheme, so its Origin is not loopback even though Host is.
+  if (origin === 'dsh-app://app') return true;
   try { return isLoopbackHostname(new URL(origin).hostname); } catch { return false; }
 }
 function originOf(url) {
