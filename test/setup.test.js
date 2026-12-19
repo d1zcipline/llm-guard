@@ -83,3 +83,74 @@ test('setup rejects an invalid upstream and leaves the previous file untouched',
   assert.equal(fs.readFileSync(target, 'utf8'), before);
   assert.equal(fs.readdirSync(path.dirname(target)).some(name => name.startsWith(path.basename(target) + '.tmp-')), false);
 });
+
+test('setup --no-tools removes upstreams.tools and keeps the other settings', () => {
+  const target = tmpPath('no-tools.json');
+  const secret = tmpPath('no-tools-secrets.env');
+  fs.writeFileSync(secret, 'CANARY=keepme12345\n', { mode: 0o600 });
+  const first = runSetup(['--yes', '--config', target, '--port', '8799', '--openai', 'https://api.example.com/v1', '--anthropic', 'https://api.example.com', '--tools', 'https://tools.example.com', '--secret-file', secret]);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(loadConfig(target).upstreams.tools.baseURL, 'https://tools.example.com');
+
+  const res = runSetup(['--yes', '--force', '--config', target, '--no-tools']);
+  assert.equal(res.status, 0, res.stderr);
+  const cfg = loadConfig(target);
+  assert.equal('tools' in cfg.upstreams, false);
+  assert.deepEqual(cfg.secretFiles, [secret]);
+  assert.equal(cfg.port, 8799);
+  assert.equal(cfg.upstreams.openai.baseURL, 'https://api.example.com/v1');
+});
+
+test('setup --clear-secret-files empties secretFiles and keeps upstreams.tools', () => {
+  const target = tmpPath('clear-secrets.json');
+  const secret = tmpPath('clear-secrets.env');
+  fs.writeFileSync(secret, 'CANARY=keepme12345\n', { mode: 0o600 });
+  const first = runSetup(['--yes', '--config', target, '--port', '8799', '--openai', 'https://api.example.com/v1', '--anthropic', 'https://api.example.com', '--tools', 'https://tools.example.com', '--secret-file', secret]);
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(loadConfig(target).secretFiles, [secret]);
+
+  const res = runSetup(['--yes', '--force', '--config', target, '--clear-secret-files']);
+  assert.equal(res.status, 0, res.stderr);
+  const cfg = loadConfig(target);
+  assert.deepEqual(cfg.secretFiles, []);
+  assert.equal(cfg.upstreams.tools.baseURL, 'https://tools.example.com');
+  assert.equal(cfg.port, 8799);
+  assert.equal(cfg.upstreams.anthropic.baseURL, 'https://api.example.com');
+});
+
+test('setup without clearing flags preserves secretFiles and upstreams.tools', () => {
+  const target = tmpPath('preserve-both.json');
+  const secret = tmpPath('preserve-both.env');
+  fs.writeFileSync(secret, 'CANARY=keepme12345\n', { mode: 0o600 });
+  const first = runSetup(['--yes', '--config', target, '--port', '8799', '--openai', 'https://api.example.com/v1', '--anthropic', 'https://api.example.com', '--tools', 'https://tools.example.com', '--secret-file', secret]);
+  assert.equal(first.status, 0, first.stderr);
+
+  const res = runSetup(['--yes', '--force', '--config', target, '--port', '8802']);
+  assert.equal(res.status, 0, res.stderr);
+  const cfg = loadConfig(target);
+  assert.equal(cfg.port, 8802);
+  assert.equal(cfg.upstreams.tools.baseURL, 'https://tools.example.com');
+  assert.deepEqual(cfg.secretFiles, [secret]);
+});
+
+test('setup usage documents the explicit clearing flags', () => {
+  const res = runSetup(['--help']);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /--no-tools/);
+  assert.match(res.stdout, /--clear-secret-files/);
+});
+
+test('test runner does not delete foreign files in test/.tmp', () => {
+  const fakeRoot = tmpPath('runner');
+  fs.mkdirSync(path.join(fakeRoot, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(fakeRoot, 'test'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'scripts', 'test.mjs'), path.join(fakeRoot, 'scripts', 'test.mjs'));
+  fs.writeFileSync(path.join(fakeRoot, 'test', 'ok.test.js'), "import { test } from 'node:test'; test('ok', () => {});\n");
+  const sentinel = path.join(fakeRoot, 'test', '.tmp', 'foreign-sentinel');
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, 'keep');
+
+  const res = spawnSync(process.execPath, [path.join(fakeRoot, 'scripts', 'test.mjs')], { cwd: fakeRoot, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  assert.equal(fs.existsSync(sentinel), true);
+});

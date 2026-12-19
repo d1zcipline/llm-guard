@@ -11,7 +11,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
 
 const args = process.argv.slice(2);
-const given = { secretFiles: [] };
+const given = {};
 let target = path.join(repoRoot, 'config.json');
 let yes = false;
 let force = false;
@@ -19,6 +19,8 @@ for (let i = 0; i < args.length; i++) {
   const arg = args[i];
   if (arg === '--yes' || arg === '-y') { yes = true; continue; }
   if (arg === '--force') { force = true; continue; }
+  if (arg === '--no-tools') { given.tools = ''; continue; }
+  if (arg === '--clear-secret-files') { given.secretFiles = []; continue; }
   if (arg === '--help' || arg === '-h') { usage(); process.exit(0); }
   const keys = { '--port': 'port', '--mode': 'mode', '--openai': 'openai', '--anthropic': 'anthropic', '--tools': 'tools', '--config': 'config' };
   if (keys[arg]) {
@@ -31,6 +33,7 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--secret-file') {
     const value = args[++i];
     if (!value) fail('--secret-file needs a value');
+    if (!given.secretFiles) given.secretFiles = [];
     given.secretFiles.push(path.resolve(value));
     continue;
   }
@@ -48,7 +51,9 @@ function usage() {
     '  --openai <url>        OpenAI-compatible upstream base URL',
     '  --anthropic <url>     Anthropic upstream base URL',
     '  --tools <url>         upstream for /v1/tools/* (optional)',
+    '  --no-tools            clear upstreams.tools (disables /v1/tools/* passthrough)',
     '  --secret-file <path>  secret file to load (repeatable; never read by this script)',
+    '  --clear-secret-files  clear secretFiles',
     '  --config <path>       target config.json (default: <repo>/config.json)',
     '  --yes                 no prompts: use flags and defaults',
     '  --force               overwrite without asking (still backs up)',
@@ -87,12 +92,13 @@ if (!yes) {
     const value = (await rl.question(question + ' [' + fallback + ']: ')).trim();
     return value || String(fallback);
   };
+  const askClearable = async question => (await rl.question(question + ': ')).trim();
   answers.port = await ask('proxy port', baseConfig.port ?? 8787);
   answers.mode = await ask('mode (mask|audit)', baseConfig.mode ?? 'mask');
   answers.openai = await ask('OpenAI-compatible upstream baseURL', baseConfig.upstreams?.openai?.baseURL ?? 'https://api.openai.com/v1');
   answers.anthropic = await ask('Anthropic upstream baseURL', baseConfig.upstreams?.anthropic?.baseURL ?? 'https://api.anthropic.com');
-  answers.tools = await ask('upstream for /v1/tools/* (empty = disabled)', baseConfig.upstreams?.tools?.baseURL ?? '');
-  const secretFiles = await ask('secret files (comma-separated, empty = none)', (baseConfig.secretFiles ?? []).join(','));
+  answers.tools = await askClearable('upstream for /v1/tools/* (empty = disabled; current: ' + (baseConfig.upstreams?.tools?.baseURL || 'none') + ')');
+  const secretFiles = await askClearable('secret files (comma-separated, empty = none; current: ' + ((baseConfig.secretFiles ?? []).join(',') || 'none') + ')');
   answers.secretFiles = secretFiles.split(',').map(s => s.trim()).filter(Boolean).map(s => path.resolve(s));
   const shown = ['port=' + answers.port, 'mode=' + answers.mode, 'openai=' + answers.openai, 'anthropic=' + answers.anthropic];
   if (answers.tools) shown.push('tools=' + answers.tools);
@@ -113,7 +119,7 @@ const mode = answers.mode ?? baseConfig.mode ?? 'mask';
 const openai = answers.openai ?? baseConfig.upstreams?.openai?.baseURL;
 const anthropic = answers.anthropic ?? baseConfig.upstreams?.anthropic?.baseURL;
 const tools = answers.tools ?? baseConfig.upstreams?.tools?.baseURL ?? '';
-const secretFiles = answers.secretFiles.length ? answers.secretFiles : (baseConfig.secretFiles ?? []);
+const secretFiles = answers.secretFiles ?? (baseConfig.secretFiles ?? []);
 if (!Number.isInteger(port) || port < 1 || port > 65535) fail('port must be an integer 1..65535');
 if (!['mask', 'audit'].includes(mode)) fail('mode must be mask or audit');
 

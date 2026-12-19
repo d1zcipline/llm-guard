@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, guardTokenPath, readGuardToken, configHashOf } from '../src/config.js';
-import { probeGuardWithRetry } from '../src/probe.js';
-import { accountBaseURLInPatch, accountFindings, doctorFindings, protectedState } from '../src/doctor.js';
+import { probeGuardWithRetry, readJsonCapped } from '../src/probe.js';
+import { accountBaseURLInPatch, accountFindings, displayBaseURL, doctorFindings, protectedState } from '../src/doctor.js';
 import { dshPatchRoutes } from '../src/profile-patch.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -113,7 +113,7 @@ let unverified = false;
 if (!token) {
   try {
     const res = await fetch('http://127.0.0.1:' + port + '/', { signal: AbortSignal.timeout(1000), redirect: 'error' });
-    const body = await res.json();
+    const body = await readJsonCapped(res);
     if (body?.ok === true && body.guard === 'llm-guard') unverified = true;
   } catch { /* nothing answers */ }
 }
@@ -137,12 +137,13 @@ if (unverified) {
   }));
 }
 
+const safeRoutes = routes === null ? null : routes.map(route => ({ ...route, baseURL: displayBaseURL(route.baseURL) }));
 const summary = {
   configPath: opts.config,
   configError,
   port,
   health: unverified ? { guard: 'unverified' } : health,
-  routes,
+  routes: safeRoutes,
   accountRoutes,
   deepseekBaseUrl,
   protected: protectedState(health, routes),
@@ -158,7 +159,7 @@ if (opts.json) {
   if (routes === null) lines.push('  routes: unknown (not inspected)');
   else {
     if (!routes.length) lines.push('  routes: none point at the guard');
-    for (const route of routes) lines.push('  route: ' + route.route + ' ' + (route.guarded ? 'guarded' : route.wrongPath ? 'direct wrong-path' : 'direct') + ' ' + (route.baseURL ?? ''));
+    for (const route of safeRoutes) lines.push('  route: ' + route.route + ' ' + (route.guarded ? 'guarded' : route.wrongPath ? 'direct wrong-path' : 'direct') + ' ' + (route.baseURL ?? ''));
   }
   lines.push('  account: ' + (accountRoutes.length || deepseekBaseUrl ? 'OVERRIDE - account traffic must go direct' : 'direct (not proxied)'));
   lines.push('  protected: ' + (summary.protected === null ? 'unknown' : summary.protected ? 'yes' : 'no'));

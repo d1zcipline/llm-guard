@@ -5,6 +5,24 @@ import { guardAuthProof } from './config.js';
 
 export const PROBE_ATTEMPTS = 3;
 export const PROBE_BACKOFF_MS = 40;
+export const PROBE_MAX_BYTES = 16 * 1024;
+
+// A local squatter must not make plugin/doctor buffer an unbounded health response.
+export async function readJsonCapped(res, maxBytes = PROBE_MAX_BYTES) {
+  if (!res?.body) return null;
+  const chunks = [];
+  let total = 0;
+  let over = false;
+  try {
+    for await (const chunk of res.body) {
+      total += chunk.length;
+      if (total > maxBytes) { over = true; break; }
+      chunks.push(Buffer.from(chunk));
+    }
+  } catch { return null; }
+  if (over) { await res.body.cancel().catch(() => {}); return null; }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return null; }
+}
 
 const CHALLENGE_HEX_BYTES = 16;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -36,7 +54,7 @@ export async function probeGuard(port, token) {
       signal: AbortSignal.timeout(1000),
       redirect: 'error',
     });
-    const body = await res.json();
+    const body = await readJsonCapped(res);
     if (!res.ok || body?.ok !== true) return null;
     if (!validHealth(body)) return { foreign: 'marker' };
     // Only a process holding the token file can answer the fresh nonce; a stale manual build (<2.2.0 token protocol)

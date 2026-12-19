@@ -366,11 +366,24 @@ export class SseRewriter {
       }
       if (!field) {
         const strKeys = Object.keys(d).filter(k => k !== 'type' && typeof d[k] === 'string' && !isOpaqueLeaf(d, 'delta', k, d[k]));
-        if (strKeys.length === 1) {
-          const k = strKeys[0];
-          const build = text => this.frame(prefix, JSON.stringify({ ...ev, delta: { ...d, [k]: text } }));
-          const t = this.pushChannel(`b${i}:${k}`, d[k], false, build);
-          return t ? [this.frame(prefix, JSON.stringify({ ...ev, delta: { ...d, [k]: t } }))] : [];
+        if (strKeys.length) {
+          const evHead = {};
+          for (const [k, v] of Object.entries(ev)) if (k !== 'delta') evHead[k] = mapStrings(v, s => restoreText(s, this.vault));
+          // Every unknown string field is its own holdback channel (F-09): spreading d into a frame would
+          // replay another channel's half placeholder. Non-string/opaque leaves can safely ride along.
+          const extra = {};
+          for (const [k, v] of Object.entries(d)) {
+            if (k === 'type' || strKeys.includes(k)) continue;
+            extra[k] = typeof v === 'string' ? v : mapStrings(v, s => restoreText(s, this.vault));
+          }
+          const build = k => text => this.frame(prefix, JSON.stringify({ ...evHead, delta: { type: d.type, ...extra, [k]: text } }));
+          const emitted = {};
+          for (const k of strKeys) {
+            const t = this.pushChannel(`b${i}:${k}`, d[k], false, build(k));
+            if (t) emitted[k] = t;
+          }
+          if (Object.keys(emitted).length) return [this.frame(prefix, JSON.stringify({ ...evHead, delta: { type: d.type, ...extra, ...emitted } }))];
+          return [];
         }
       }
       return [this.frame(prefix, JSON.stringify(mapStrings(ev, s => restoreText(s, this.vault))))];

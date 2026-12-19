@@ -213,6 +213,8 @@ function writeFrame(res, data, { signal, stallMs } = {}) {
 
 export async function startServer(cfg, opts = {}) {
   cfg = normalizeConfig(cfg);
+  // The hash identifies the config file the doctor compares against; CLI --port/--audit-file are runtime overrides.
+  const healthConfigHash = opts.configHash ?? configHashOf(cfg);
   // A forged local health cannot mimic this instance without the 0600 token file (P2-4).
   const guardToken = ensureGuardToken(opts.tokenFile ?? guardTokenPath);
   const vault = opts.vault ?? new Vault();
@@ -292,10 +294,19 @@ export async function startServer(cfg, opts = {}) {
         const stallMs = Math.min(cfg.bodyTimeoutMs, cfg.upstreamTimeoutMs);
         let streamAborted = null;
         let done = false;
+        let responseLimitHit = false;
+        let streamBytes = 0;
         try {
           for await (const chunk of up.body) {
             // upstreamTimeoutMs is an idle timeout: a healthy long stream must not be cut at a fixed wall-clock deadline (SSE2-11)
             timer.refresh();
+            streamBytes += chunk.length;
+            if (streamBytes > cfg.maxResponseBytes) {
+              responseLimitHit = true;
+              const limit = new Error('upstream stream exceeds maxResponseBytes');
+              limit.streamLimit = true;
+              throw limit;
+            }
             const frames = rewriter.feed(decoder.decode(chunk, { stream: true }));
             if (frames.length) await writeFrame(res, frames.join(''), { signal: ctrl.signal, stallMs });
             // [DONE]/message_stop is the end of the logical response; a keep-alive gateway may hold the socket open (SSE2-9)
@@ -307,7 +318,7 @@ export async function startServer(cfg, opts = {}) {
           if (end.length) await writeFrame(res, end.join(''), { signal: ctrl.signal, stallMs });
         } catch (e) {
           // A stalled reader is worth naming explicitly: it frees the slot without an upstream failure (R3-REV-04).
-          streamAborted = e && e.clientStalled ? 'client_stalled' : abortReason ?? (e && e.name === 'AbortError' ? 'aborted' : 'stream_error');
+          streamAborted = e && e.clientStalled ? 'client_stalled' : e && e.streamLimit ? 'response_limit' : abortReason ?? (e && e.name === 'AbortError' ? 'aborted' : 'stream_error');
           // Flush the holdback first: a restored tail must not land after the error frame (SSE2-10)
           try { const end = rewriter.end(); if (end.length && !res.writableEnded && !res.destroyed) await writeFrame(res, end.join(''), { stallMs }); } catch { /* client or upstream gone */ }
           // A truncated SSE stream must not look like a successful [DONE]: tell the client and audit it
@@ -315,8 +326,8 @@ export async function startServer(cfg, opts = {}) {
             try { await writeFrame(res, 'event: error\ndata: ' + JSON.stringify({ error: { message: 'upstream stream aborted', reason: streamAborted } }) + '\n\n', { stallMs }); } catch { /* client gone */ }
           }
         }
-        // break releases the reader lock (same rule as readResponse); only now may the upstream connection be closed
-        if (done) await up.body.cancel().catch(() => {});
+        // break/throw releases the reader lock (same rule as readResponse); only now may the upstream connection be closed
+        if (done || responseLimitHit) await up.body.cancel().catch(() => {});
         const egress = { dir: 'egress', route: protocol, ...upstreamTag, upstreamStatus: up.status, masked: cfg.mode === 'mask' ? det.length : 0, streamed: true };
         if (streamAborted) { egress.aborted = true; egress.reason = streamAborted; }
         safeLog(egress);
@@ -410,7 +421,7 @@ export async function startServer(cfg, opts = {}) {
         return json(res, 400, { error: { message: 'encoded path not allowed by guard' } });
       }
       if (req.method === 'GET' && p === '/') {
-        const body = { ok: true, guard: 'llm-guard', version: pkg.version, mode: cfg.mode, configHash: configHashOf(cfg) };
+        const body = { ok: true, guard: 'llm-guard', version: pkg.version, mode: cfg.mode, configHash: healthConfigHash };
         // A2 challenge-response: the caller proves it read the same token file; only the HMAC proof is returned.
         const challenge = req.headers['x-guard-challenge'];
         if (typeof challenge === 'string' && GUARD_CHALLENGE_RE.test(challenge)) body.authProof = guardAuthProof(guardToken, challenge);
@@ -548,8 +559,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
   }
   const cfg = loadConfig(file);
+  const configHash = configHashOf(cfg);
   if (port !== undefined) cfg.port = port;
   if (auditFile !== undefined) cfg.auditFile = path.resolve(auditFile);
-  const { port: bound } = await startServer(cfg);
+  const { port: bound } = await startServer(cfg, { configHash });
   process.stdout.write(`llm-guard listening on 127.0.0.1:${bound} mode=${cfg.mode}\n`);
 }

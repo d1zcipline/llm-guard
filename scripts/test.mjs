@@ -43,9 +43,6 @@ if (files.length === 0) {
   process.exit(1);
 }
 
-// The suites keep their stands in test/.tmp and do not clean up after themselves (docs/testing.md).
-fs.rmSync(path.join(repoRoot, 'test', '.tmp'), { recursive: true, force: true });
-
 const child = spawnSync(process.execPath, ['--test', ...files], {
   cwd: repoRoot,
   stdio: 'inherit',

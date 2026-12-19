@@ -26,7 +26,7 @@ const PRIORITY = { PRIVATE_KEY: 0, CONNSTRING: 0, EMAIL: 2, PHONE: 2, ENTROPY: 3
 const MAX_SPANS = 100000;
 // A single hostile token (unterminated PEM, huge email local part) must not be registered as one
 // multi-megabyte value: masking it in bounded pieces keeps memory proportional to the body.
-const MAX_SPAN_CHUNK = 64 * 1024;
+export const MAX_SPAN_CHUNK = 64 * 1024;
 // Chunk size for the span-dense fallback.
 const MAX_CHUNK = 64 * 1024;
 // Cap for vault matches protected globally in the span-dense fallback (the rest is matched per chunk).

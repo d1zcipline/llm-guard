@@ -2,6 +2,17 @@ import { configHashOf } from './config.js';
 
 export { configHashOf };
 
+// Doctor output is shared with terminals/logs; credentials or query tokens in a provider baseURL must not be echoed.
+export function displayBaseURL(value) {
+  if (typeof value !== 'string' || !value) return value ?? null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '[non-http baseURL]';
+    const pathname = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
+    return url.origin + pathname;
+  } catch { return '[invalid baseURL]'; }
+}
+
 // One diagnosis shared by the agent tool, the CLI and the UI; pure so every case is testable without DSH.
 // health: probeGuard result (null = nothing answers, {foreign} = unauthenticated, {guard,mode,version} = verified).
 // configHash: configHashOf(the file on disk) — differs from health.configHash when the file was edited after start.

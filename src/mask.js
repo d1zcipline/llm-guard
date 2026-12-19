@@ -1,5 +1,5 @@
-import { findSpans, maskText, restoreText, isCodeLikeAssign, isAllowlisted } from './detect.js';
-import { MIN_GLOBAL_SECRET_LEN, PLACEHOLDER_RE } from './vault.js';
+import { findSpans, maskText, restoreText, isCodeLikeAssign, isAllowlisted, MAX_SPAN_CHUNK } from './detect.js';
+import { MIN_GLOBAL_SECRET_LEN, PLACEHOLDER_RE, MAX_VAULT_VALUE_LEN } from './vault.js';
 import { GENERIC_ASSIGN_KEY_RE } from './rules.js';
 
 // A JSON key is a protocol identifier the provider must echo back (schema property names, tool_use.input
@@ -188,14 +188,25 @@ function hasKnownPlaceholder(value, vault) {
 
 // F-04: in structured payloads the credential keyword is a property key, so the string leaf alone
 // never matches the assignment regex. Register the direct value with the same inline/allowlist rules.
-function maskAssignValue(value, vault, cfg, det) {
-  if (typeof value !== 'string' || value.length < MIN_GLOBAL_SECRET_LEN) return null;
-  if (isAllowlisted(value, cfg) || hasKnownPlaceholder(value, vault)) return null;
-  const inline = value.length < MIN_GLOBAL_SECRET_LEN || isCodeLikeAssign('GENERIC_ASSIGN', value);
+function registerAssignChunk(value, vault, inline, det) {
   const ph = vault.register(value, 'GENERIC_ASSIGN', inline);
   if (!ph) throw new Error('secret placeholder registration failed');
   det?.push({ type: 'GENERIC_ASSIGN', id: ph });
   return ph;
+}
+
+function maskAssignValue(value, vault, cfg, det) {
+  if (typeof value !== 'string' || value.length < MIN_GLOBAL_SECRET_LEN) return null;
+  if (isAllowlisted(value, cfg) || hasKnownPlaceholder(value, vault)) return null;
+  const inline = value.length < MIN_GLOBAL_SECRET_LEN || isCodeLikeAssign('GENERIC_ASSIGN', value);
+  if (value.length <= MAX_VAULT_VALUE_LEN) return registerAssignChunk(value, vault, inline, det);
+  // register() refuses a value over MAX_VAULT_VALUE_LEN; bounded chunks under the same inline mode
+  // restore by concatenation (same approach as spanPlaceholders in detect.js).
+  let out = '';
+  for (let pos = 0; pos < value.length; pos += MAX_SPAN_CHUNK) {
+    out += registerAssignChunk(value.slice(pos, pos + MAX_SPAN_CHUNK), vault, inline, det);
+  }
+  return out;
 }
 
 function maskAssignKey(key, value, vault, cfg, det) {
