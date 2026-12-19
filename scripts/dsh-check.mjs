@@ -120,7 +120,7 @@ for (const name of profileNames) {
   try { text = fs.readFileSync(path.join(profileRoot, name, 'cordis.patch.yml'), 'utf8'); } catch { continue; }
   const blocks = blocksOf(text);
   // The account entry must not be routed through the guard: rewriting it breaks DSH sign-in.
-  const accountBaseURL = blocks.some(block => block.id && block.id.toLowerCase().includes('account') && block.baseURL);
+  const accountBaseURL = blocks.some(block => block.id && /account(?:$|[-_])/i.test(block.id) && block.baseURL);
   profiles.push({
     name,
     patch: 'present',

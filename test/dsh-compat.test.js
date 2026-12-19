@@ -55,21 +55,36 @@ test('invalid definitions are a warned no-op', () => {
 test('readRowConfigs maps configuration() rows', () => {
   const editor = {
     configuration: () => [
-      { entry: { options: { id: 'llm-deepseek', config: { baseURL: 'http://127.0.0.1:8787' } } }, override: { baseURL: 'http://127.0.0.1:8787' } },
+      { entry: { options: { id: 'llm-deepseek', name: 'llm-deepseek', config: { baseURL: 'http://127.0.0.1:8787' } } }, override: { baseURL: 'http://127.0.0.1:8787' } },
     ],
   };
   assert.deepEqual(readRowConfigs(ctxWith({ configEditor: editor })), [
-    { id: 'llm-deepseek', config: { baseURL: 'http://127.0.0.1:8787' }, override: { baseURL: 'http://127.0.0.1:8787' } },
+    { id: 'llm-deepseek', name: 'llm-deepseek', config: { baseURL: 'http://127.0.0.1:8787' }, override: { baseURL: 'http://127.0.0.1:8787' } },
   ]);
 });
 
 test('readRowConfigs maps entries() rows when configuration() is absent', () => {
   const editor = {
-    entries: () => [{ options: { id: 'llm-pi-ai:demo', config: { baseURL: 'http://127.0.0.1:8787/v1' } } }],
+    entries: () => [{ options: { id: 'llm-pi-ai:demo', name: 'llm-pi-ai', config: { baseURL: 'http://127.0.0.1:8787/v1' } } }],
   };
   assert.deepEqual(readRowConfigs(ctxWith({ configEditor: editor })), [
-    { id: 'llm-pi-ai:demo', config: { baseURL: 'http://127.0.0.1:8787/v1' }, override: { baseURL: 'http://127.0.0.1:8787/v1' } },
+    { id: 'llm-pi-ai:demo', name: 'llm-pi-ai', config: { baseURL: 'http://127.0.0.1:8787/v1' }, override: { baseURL: 'http://127.0.0.1:8787/v1' } },
   ]);
+});
+
+test('readRowConfigs carries the plugin name of a pi-ai provider row', () => {
+  const editor = {
+    configuration: () => [{
+      entry: { options: { id: 'llm-pi-ai-team-gateway', name: '@deepseek-ai/dsh-llm-pi-ai/provider', config: { provider: 'team-gateway', api: 'openai-completions', baseURL: 'https://gateway.team.example/v1' } } },
+      override: { provider: 'team-gateway', api: 'openai-completions', baseURL: 'https://gateway.team.example/v1' },
+    }],
+  };
+  assert.deepEqual(readRowConfigs(ctxWith({ configEditor: editor })), [{
+    id: 'llm-pi-ai-team-gateway',
+    name: '@deepseek-ai/dsh-llm-pi-ai/provider',
+    config: { provider: 'team-gateway', api: 'openai-completions', baseURL: 'https://gateway.team.example/v1' },
+    override: { provider: 'team-gateway', api: 'openai-completions', baseURL: 'https://gateway.team.example/v1' },
+  }]);
 });
 
 test('readRowConfigs returns null when ctx.get throws or the editor is absent', () => {

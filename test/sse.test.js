@@ -143,3 +143,73 @@ test('openai finish frame after content+tail, valid order', () => {
   assert.ok(finIdx >= 0);
   assert.ok(!evs.slice(finIdx + 1).some(e => e.choices?.[0]?.delta?.content));
 });
+
+// F-09(a): unknown string delta fields must get a holdback channel like content/reasoning_content.
+test('F-09: unknown OpenAI delta.reasoning restores placeholder split across events', () => {
+  const v = new Vault();
+  v.register(AWS, 'AWS');
+  const ph = v.byValue.get(AWS);
+  const half = Math.ceil(ph.length / 2);
+  const events = [
+    { choices: [{ index: 0, delta: { reasoning: 'think ' + ph.slice(0, half) }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: { reasoning: ph.slice(half) + ' end' }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+  ];
+  const frames = feedAll(new SseRewriter(v, 'openai'), sse(events) + 'data: [DONE]\n\n');
+  const evs = dataEvents(frames);
+  const text = evs.map(e => e.choices?.[0]?.delta?.reasoning ?? '').join('');
+  assert.equal(text, 'think ' + AWS + ' end');
+  assert.ok(!frames.join('').includes(ph), 'placeholder must not leak');
+});
+
+test('F-09: unknown OpenAI delta field split across one-char events restores', () => {
+  const v = new Vault();
+  v.register(AWS, 'AWS');
+  const ph = v.byValue.get(AWS);
+  const events = [];
+  for (const ch of 'x ' + ph + ' y') events.push({ choices: [{ index: 0, delta: { provider_reasoning: ch }, finish_reason: null }] });
+  events.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+  const frames = feedAll(new SseRewriter(v, 'openai'), sse(events) + 'data: [DONE]\n\n');
+  const text = dataEvents(frames).map(e => e.choices?.[0]?.delta?.provider_reasoning ?? '').join('');
+  assert.equal(text, 'x ' + AWS + ' y');
+  assert.ok(!frames.join('').includes(ph));
+});
+
+test('F-09: unknown Anthropic delta field restores placeholder split across events', () => {
+  const v = new Vault();
+  v.register(AWS, 'AWS');
+  const ph = v.byValue.get(AWS);
+  const half = Math.ceil(ph.length / 2);
+  const events = [
+    { type: 'message_start' },
+    { type: 'content_block_delta', index: 0, delta: { type: 'reasoning_delta', reasoning: 'plan ' + ph.slice(0, half) } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'reasoning_delta', reasoning: ph.slice(half) + ' done' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_stop' },
+  ];
+  const frames = feedAll(new SseRewriter(v, 'anthropic'), sse(events));
+  const evs = dataEvents(frames);
+  const text = evs.filter(e => e.delta?.type === 'reasoning_delta').map(e => e.delta.reasoning).join('');
+  assert.equal(text, 'plan ' + AWS + ' done');
+  assert.ok(!frames.join('').includes(ph));
+});
+
+// F-09(b): id-only-in-first-delta streams must not split one call across an id-keyed and a position-keyed channel.
+test('F-09: tool_call without index keeps one args channel when id appears only in first delta', () => {
+  const v = new Vault();
+  v.register(AWS, 'AWS');
+  const ph = v.byValue.get(AWS);
+  const args = JSON.stringify({ command: 'echo ' + ph });
+  const cut = args.indexOf(ph) + 5;
+  const rw = new SseRewriter(v, 'openai');
+  const out = [];
+  out.push(...rw.feed(sse([{ choices: [{ index: 0, delta: { tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'bash', arguments: args.slice(0, cut) } }] }, finish_reason: null }] }])));
+  out.push(...rw.feed(sse([{ choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: args.slice(cut) } }] }, finish_reason: null }] }])));
+  assert.equal([...rw.channels.keys()].filter(k => k.includes(':args')).length, 1, 'one args channel');
+  out.push(...rw.feed(sse([{ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }]) + 'data: [DONE]\n\n'));
+  out.push(...rw.end());
+  const frames = out;
+  const acc = dataEvents(frames).flatMap(e => e.choices?.[0]?.delta?.tool_calls || []).map(t => t.function?.arguments || '').join('');
+  assert.equal(JSON.parse(acc).command, 'echo ' + AWS);
+  assert.ok(!frames.join('').includes(ph));
+});

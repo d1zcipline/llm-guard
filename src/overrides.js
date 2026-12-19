@@ -1,25 +1,91 @@
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { editorEdit, editorEntries } from './dsh-compat.js';
 
-const LOOPBACK = '(?:127\\.0\\.0\\.1|localhost|\\[::1\\])';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 // A named route is a guard route on any port (a second instance is still a guard); the root form is this instance.
-const NAMED_GUARD_RE = new RegExp('^http://' + LOOPBACK + ':\\d+/r/[a-z][a-z0-9-]{0,31}(?:/v1)?/?$');
-// Our own override target (with or without the /v1 path): seeing it again means the saved "previous" is the original.
-const LOCAL_GUARD_ROOT_RE = new RegExp('^http://' + LOOPBACK + ':\\d+(?:/v1)?/?$');
+const NAMED_PATH_RE = /^\/r\/([a-z][a-z0-9-]{0,31})(\/v1)?$/;
+// pi-ai provider rows carry the route fields at the top level of the row config.
+export const PROVIDER_ROW_NAME = '@deepseek-ai/dsh-llm-pi-ai/provider';
+const UNSUPPORTED_APIS = new Set(['openai-responses']);
 
-function guardedUrl(baseURL, port) {
-  if (typeof baseURL !== 'string') return false;
-  return new RegExp('^http://' + LOOPBACK + ':' + Number(port) + '(?:/v1)?/?$').test(baseURL) || NAMED_GUARD_RE.test(baseURL);
+function parseGuardUrl(baseURL) {
+  if (typeof baseURL !== 'string' || !baseURL.trim()) return null;
+  let url;
+  try { url = new URL(baseURL.trim()); } catch { return null; }
+  if (url.protocol !== 'http:') return null;
+  if (url.username || url.password || url.search || url.hash) return null;
+  const host = url.hostname.endsWith('.') ? url.hostname.slice(0, -1) : url.hostname;
+  if (!LOOPBACK_HOSTS.has(host)) return null;
+  return { port: url.port ? Number(url.port) : 80, path: url.pathname.replace(/\/+$/, '') || '/' };
+}
+
+// `anthropic` routes are served at the root, `openai` routes under /v1; a named /r/<name> route follows the same rule.
+// protocol=null (unknown api) accepts either shape so legacy catalog routes are still recognised.
+export function guardedUrl(baseURL, port, protocol = null) {
+  if (UNSUPPORTED_APIS.has(protocol)) return false;
+  const parsed = parseGuardUrl(baseURL);
+  if (!parsed) return false;
+  if (parsed.path === '/' || parsed.path === '/v1') {
+    if (parsed.port !== Number(port)) return false;
+    if (parsed.path === '/v1') return protocol !== 'anthropic';
+    return protocol !== 'openai';
+  }
+  const named = NAMED_PATH_RE.exec(parsed.path);
+  if (!named) return false;
+  if (named[2]) return protocol !== 'anthropic';
+  return protocol !== 'openai';
+}
+
+function looksLikeGuardUrl(baseURL, port) {
+  const parsed = parseGuardUrl(baseURL);
+  if (!parsed) return false;
+  if (parsed.port === Number(port)) return true;
+  return /^\/r\/[a-z][a-z0-9-]{0,31}(?:\/|$)/.test(parsed.path);
+}
+
+// A loopback guard target (root or named /r/<name>, with or without /v1) left in the profile by an earlier apply:
+// seeing it again means the saved "previous" still holds the original provider endpoint.
+function isGuardTargetUrl(baseURL) {
+  const parsed = parseGuardUrl(baseURL);
+  if (!parsed) return false;
+  return parsed.path === '/' || parsed.path === '/v1' || NAMED_PATH_RE.test(parsed.path);
+}
+
+export function apiProtocol(api) {
+  if (api === 'anthropic-messages') return 'anthropic';
+  if (api === 'openai-completions') return 'openai';
+  return null;
+}
+
+export function isUnsupportedApi(api) {
+  return UNSUPPORTED_APIS.has(api);
+}
+
+// Shared route annotation for routeSummary and the profile-patch reader (doctor CLI).
+export function routeGuardInfo(baseURL, port, api) {
+  const unsupported = isUnsupportedApi(api);
+  const protocol = apiProtocol(api);
+  const guarded = !unsupported && guardedUrl(baseURL, port, protocol);
+  const info = { protocol, guarded };
+  if (!guarded && !unsupported && looksLikeGuardUrl(baseURL, port)) info.wrongPath = true;
+  return info;
 }
 
 function originOf(url) {
-  try { return new URL(url).origin; } catch { return null; }
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try { return new URL(url.trim()).origin; } catch { return null; }
+}
+
+export function isPiAiProviderRow({ id, name, config } = {}) {
+  if (name === PROVIDER_ROW_NAME) return true;
+  // Older editor stubs may omit `name`; the row ids DSH generates are still unambiguous with a provider key.
+  return typeof id === 'string' && id.startsWith('llm-pi-ai-') && typeof config?.provider === 'string';
 }
 
 // The DeepSeek Account route authenticates against its own endpoint; a baseURL override breaks it and must never be
 // routed through the guard. The id is the only stable marker across DSH versions.
 export function isAccountRoute(id) {
-  return typeof id === 'string' && /account/i.test(id);
+  return typeof id === 'string' && /account(?:$|[-_])/i.test(id);
 }
 
 // Rows that already carry an Account baseURL override; the caller reports them instead of silently ignoring the breakage.
@@ -35,44 +101,75 @@ export function accountRoutes(configs) {
 
 // Which provider routes point at the guard. configs: live row configs [{id, config, override}].
 export function routeSummary(configs, port) {
+  if (configs == null) return null;
   const routes = [];
-  for (const { id, config } of configs ?? []) {
-    if (id === 'llm-deepseek') routes.push({ route: id, baseURL: config?.baseURL ?? null });
+  for (const row of configs) {
+    const { id, config } = row;
+    if (isAccountRoute(id)) continue;
+    if (id === 'llm-deepseek') {
+      const baseURL = config?.baseURL ?? null;
+      routes.push({ route: id, baseURL, ...routeGuardInfo(baseURL, port, 'anthropic-messages') });
+      continue;
+    }
     if (id === 'llm-pi-ai') {
-      for (const [name, p] of Object.entries(config?.providers ?? {})) routes.push({ route: `${id}:${name}`, baseURL: p?.baseURL ?? null });
+      for (const [name, p] of Object.entries(config?.providers ?? {})) {
+        const baseURL = p?.baseURL ?? null;
+        routes.push({ route: `${id}:${name}`, baseURL, ...routeGuardInfo(baseURL, port, p?.api) });
+      }
+      continue;
+    }
+    if (isPiAiProviderRow(row)) {
+      const baseURL = config?.baseURL ?? null;
+      routes.push({ route: id, baseURL, ...routeGuardInfo(baseURL, port, config?.api) });
     }
   }
-  return routes.map(r => ({ ...r, guarded: guardedUrl(r.baseURL, port) }));
+  return routes;
 }
 
-const OPENAI_APIS = new Set(['openai-completions', 'openai-responses']);
+function unsupportedReason(api) {
+  return `api ${api} is not supported by the guard: the proxy does not serve /v1/responses`;
+}
 
 // Pure plan of what apply-overrides would change; guarded routes and unknown protocols are skipped, never guessed.
 export function overridePlan(configs, port, routes) {
   const root = `http://127.0.0.1:${port}`;
   const want = routes ? new Set(routes) : null;
   const plan = [];
-  for (const { id, config, override } of configs ?? []) {
+  for (const row of configs ?? []) {
+    const { id, config, override } = row;
     // Always, even when explicitly requested: pointing Account at the guard breaks its own auth flow.
     if (isAccountRoute(id)) { plan.push({ route: id, skip: 'account route is never proxied' }); continue; }
     if (id === 'llm-deepseek') {
       if (want && !want.has(id)) continue;
       const previous = config?.baseURL ?? null;
-      if (guardedUrl(previous, port)) { plan.push({ route: id, skip: 'already guarded' }); continue; }
+      if (guardedUrl(previous, port, 'anthropic')) { plan.push({ route: id, skip: 'already guarded' }); continue; }
       plan.push({ route: id, entryId: id, protocol: 'anthropic', url: root, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
+      continue;
     }
     if (id === 'llm-pi-ai') {
       for (const [name, p] of Object.entries(config?.providers ?? {})) {
         const route = `${id}:${name}`;
         if (want && !want.has(route)) continue;
-        const protocol = p?.api === 'anthropic-messages' ? 'anthropic' : OPENAI_APIS.has(p?.api) ? 'openai' : null;
+        if (isUnsupportedApi(p?.api)) { plan.push({ route, skip: unsupportedReason(p.api) }); continue; }
+        const protocol = apiProtocol(p?.api);
         if (!protocol) { plan.push({ route, skip: 'api missing or unsupported; set api explicitly' }); continue; }
         const url = protocol === 'anthropic' ? root : `${root}/v1`;
         const previous = p?.baseURL ?? null;
-        if (guardedUrl(previous, port)) { plan.push({ route, skip: 'already guarded' }); continue; }
+        if (guardedUrl(previous, port, protocol)) { plan.push({ route, skip: 'already guarded' }); continue; }
         const own = Object.hasOwn((override ?? {}).providers ?? {}, name) && Object.hasOwn((override ?? {}).providers?.[name] ?? {}, 'baseURL');
         plan.push({ route, entryId: id, provider: name, protocol, url, previous, own });
       }
+      continue;
+    }
+    if (isPiAiProviderRow(row)) {
+      if (want && !want.has(id)) continue;
+      if (isUnsupportedApi(config?.api)) { plan.push({ route: id, skip: unsupportedReason(config.api) }); continue; }
+      const protocol = apiProtocol(config?.api);
+      if (!protocol) { plan.push({ route: id, skip: 'api missing or unsupported; set api explicitly' }); continue; }
+      const url = protocol === 'anthropic' ? root : `${root}/v1`;
+      const previous = config?.baseURL ?? null;
+      if (guardedUrl(previous, port, protocol)) { plan.push({ route: id, skip: 'already guarded' }); continue; }
+      plan.push({ route: id, entryId: id, protocol, url, previous, own: Object.hasOwn(override ?? {}, 'baseURL') });
     }
   }
   // One guard instance forwards a protocol to exactly one configured upstream: routing two different hosts through
@@ -80,7 +177,12 @@ export function overridePlan(configs, port, routes) {
   const changes = plan.filter(p => !p.skip);
   for (const protocol of new Set(changes.map(p => p.protocol))) {
     const group = changes.filter(p => p.protocol === protocol);
-    const origins = new Set(group.map(p => originOf(p.previous)).filter(Boolean));
+    const unknown = group.find(p => originOf(p.previous) === null);
+    if (unknown) {
+      for (const p of group) p.skip = `baseURL missing or invalid for ${unknown.route}; set baseURL explicitly or configure routes.<name> and use /r/<name> URLs`;
+      continue;
+    }
+    const origins = new Set(group.map(p => originOf(p.previous)));
     if (origins.size > 1) {
       for (const p of group) p.skip = 'providers use different hosts; configure routes.<name> and use /r/<name> URLs';
     }
@@ -113,7 +215,13 @@ export async function applyOverrides({ editor, configs, port, routes, stateFile 
     // A re-apply after a port change sees our own previous guard URL as the provider's current value; overwriting
     // the saved original here would make remove-overrides restore a dead guard URL instead of the provider.
     const saved = state[p.route];
-    if (!saved || !LOCAL_GUARD_ROOT_RE.test(p.previous)) state[p.route] = { previous: p.previous, own: p.own };
+    if (!saved || !isGuardTargetUrl(p.previous)) {
+      state[p.route] = { previous: p.previous, own: p.own, entryId: p.entryId, provider: p.provider ?? null };
+    } else {
+      // State written by older builds has no routing metadata; enrich it without touching the saved original.
+      if (!Object.hasOwn(saved, 'entryId')) saved.entryId = p.entryId;
+      if (!Object.hasOwn(saved, 'provider')) saved.provider = p.provider ?? null;
+    }
   }
   writeState(stateFile, state);
   const applied = [];
@@ -139,9 +247,13 @@ export async function removeOverrides({ editor, stateFile }) {
   const state = readState(stateFile);
   const restored = [];
   for (const route of Object.keys(state)) {
-    const { previous, own } = state[route];
-    const entryId = route.split(':')[0];
-    const provider = route.includes(':') ? route.slice(entryId.length + 1) : null;
+    const saved = state[route] ?? {};
+    const { previous, own } = saved;
+    const fallbackEntryId = route.split(':')[0];
+    const fallbackProvider = route.includes(':') ? route.slice(fallbackEntryId.length + 1) : null;
+    // Provider-row ids may contain ':'; never infer the dict provider from the route key when the state says otherwise.
+    const entryId = saved.entryId ?? fallbackEntryId;
+    const provider = Object.hasOwn(saved, 'provider') ? saved.provider : fallbackProvider;
     const entry = editorEntries(editor).find(e => e.options.id === entryId);
     if (!entry) throw new Error('llm-guard: config entry not found: ' + entryId);
     await editorEdit(editor, entry, (current, inherited) => {

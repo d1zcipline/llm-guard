@@ -70,6 +70,7 @@ export class SseRewriter {
     this.prefixLines = [];
     this.dataLines = [];
     this.channels = new Map();
+    this.toolKeys = new Map();
     this.eventBytes = 0;
     this.broken = false;
     this.done = false; // a terminal frame was seen; the server stops reading the upstream (SSE2-9)
@@ -170,6 +171,7 @@ export class SseRewriter {
     this.dataLines = [];
     this.prefixLines = [];
     this.channels.clear();
+    this.toolKeys.clear();
     this.broken = true;
     const e = new Error(message);
     e.code = 'SSE_LIMIT';
@@ -233,6 +235,21 @@ export class SseRewriter {
       if (keyPrefix) this.channels.delete(key);
     }
     if (!keyPrefix) this.channels.clear();
+    if (!keyPrefix) this.toolKeys.clear();
+    else {
+      const m = /^c(\d+):$/.exec(keyPrefix);
+      if (m) this.toolKeys.delete(Number(m[1]));
+    }
+  }
+
+  toolState(ci) {
+    let st = this.toolKeys.get(ci);
+    if (!st) {
+      if (this.toolKeys.size >= MAX_CHANNELS) this.limitExceeded('SSE stream channel limit exceeded');
+      st = { byId: new Map(), byPos: new Map() };
+      this.toolKeys.set(ci, st);
+    }
+    return st;
   }
 
   openaiEvent(ev, prefix) {
@@ -269,8 +286,20 @@ export class SseRewriter {
         const tcs = [];
         for (const [tpos, tc] of d.tool_calls.entries()) {
           if (!tc || typeof tc !== 'object') { tcs.push(tc); continue; }
-          // index is the client's reassembly key; fall back to id/position so distinct calls never share a channel (SSE2-4)
-          const ti = Number.isInteger(tc.index) ? tc.index : (typeof tc.id === 'string' ? tc.id : `p${tpos}`);
+          // index is the client's reassembly key; without it a gateway sends id only in the first delta, so
+          // id/position mappings keep one call on one channel instead of splitting id and position (F-09b, SSE2-4)
+          const st = this.toolState(ci);
+          const idKey = typeof tc.id === 'string' ? tc.id : null;
+          let ti;
+          if (Number.isInteger(tc.index)) ti = tc.index;
+          else if (idKey !== null && st.byId.has(idKey)) ti = st.byId.get(idKey);
+          else if (idKey !== null) ti = idKey;
+          else if (st.byPos.has(tpos)) ti = st.byPos.get(tpos);
+          else ti = `p${tpos}`;
+          if (idKey !== null && !st.byId.has(idKey) && st.byId.size >= MAX_CHANNELS) this.limitExceeded('SSE stream channel limit exceeded');
+          if (!st.byPos.has(tpos) && st.byPos.size >= MAX_CHANNELS) this.limitExceeded('SSE stream channel limit exceeded');
+          if (idKey !== null) st.byId.set(idKey, ti);
+          st.byPos.set(tpos, ti);
           const tiOut = Number.isInteger(tc.index) ? tc.index : tpos;
           const id = typeof tc.id === 'string' ? restoreText(tc.id, this.vault) : tc.id;
           const name = typeof tc.function?.name === 'string' ? restoreText(tc.function.name, this.vault) : tc.function?.name;
@@ -297,6 +326,12 @@ export class SseRewriter {
         if (k === 'tool_calls' || k === 'function_call') continue;
         if (['content', 'reasoning_content', 'refusal'].includes(k)) {
           if (v !== null && typeof v === 'object') { nd[k] = mapStrings(v, s => restoreText(s, this.vault), k); any = true; }
+          continue;
+        }
+        if (typeof v === 'string') {
+          // every unknown string delta field (`reasoning`, provider extras) needs the same holdback as content (F-09a)
+          const t = this.pushChannel(`c${ci}:${k}`, v, false, text => flushEmit({ [k]: text }));
+          if (t) { nd[k] = t; any = true; }
           continue;
         }
         // unknown/extra delta fields are text too: restore generically, leaving binary leaves alone (RT2-03, contract §4/§5)
@@ -328,6 +363,15 @@ export class SseRewriter {
         const escape = field === 'partial_json';
         const t = this.pushChannel(`b${i}:${field}`, d[field], escape, text => this.frame(prefix, JSON.stringify({ ...ev, delta: { type: d.type, [field]: text } })));
         return t ? [this.frame(prefix, JSON.stringify({ ...ev, delta: { type: d.type, [field]: t } }))] : [];
+      }
+      if (!field) {
+        const strKeys = Object.keys(d).filter(k => k !== 'type' && typeof d[k] === 'string' && !isOpaqueLeaf(d, 'delta', k, d[k]));
+        if (strKeys.length === 1) {
+          const k = strKeys[0];
+          const build = text => this.frame(prefix, JSON.stringify({ ...ev, delta: { ...d, [k]: text } }));
+          const t = this.pushChannel(`b${i}:${k}`, d[k], false, build);
+          return t ? [this.frame(prefix, JSON.stringify({ ...ev, delta: { ...d, [k]: t } }))] : [];
+        }
       }
       return [this.frame(prefix, JSON.stringify(mapStrings(ev, s => restoreText(s, this.vault))))];
     }

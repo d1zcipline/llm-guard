@@ -151,4 +151,4 @@ fs.renameSync(tmp, target);
 fs.chmodSync(target, 0o600);
 
 process.stdout.write('setup: wrote ' + target + ' (port ' + port + ', mode ' + mode + ')' + (backup ? '; backup ' + backup : '') + '\n');
-process.stdout.write('setup: next — make doctor; restart the proxy to apply (Pi: /guard restart; DSH: toggle the plugin or make start)\n');
+process.stdout.write('setup: next — make doctor; restart the proxy to apply (DSH: toggle the plugin or make start)\n');

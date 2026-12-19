@@ -9,8 +9,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
-import { doctorFindings, protectedState, configHashOf } from '../src/doctor.js';
+import { accountBaseURLInPatch, doctorFindings, protectedState, configHashOf } from '../src/doctor.js';
 import { loadConfig } from '../src/config.js';
+import { dshPatchRoutes } from '../src/profile-patch.js';
+import { hasPosixModes } from './support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -57,8 +59,14 @@ function writeToken(name = 'token') {
   return tmpFile(name, 'a'.repeat(64));
 }
 
-function modelsFile(name, port, provider = 'deepseek') {
-  return tmpFile(name, JSON.stringify({ providers: { [provider]: { baseUrl: `http://127.0.0.1:${port}/r/${provider}/v1` } } }));
+function writeProfiles(name, files) {
+  const dir = path.join(tmpDir, `${runId}-${name}`);
+  for (const [profile, patch] of Object.entries(files)) {
+    fs.mkdirSync(path.join(dir, profile), { recursive: true });
+    fs.writeFileSync(path.join(dir, profile, 'cordis.patch.yml'), patch);
+  }
+  created.push(dir);
+  return dir;
 }
 
 // execFile, not spawnSync: the guard under test lives in this process, and a sync spawn would block its event loop.
@@ -116,23 +124,23 @@ test('doctor exits 1 with the config error when config.json is missing', async (
 test('doctor reports fail-closed when a route points at a dead guard', async () => {
   const port = await freePort();
   const config = writeConfig('dead.json', guardConfig(port));
-  const models = modelsFile('dead-models.json', port);
+  const profiles = writeProfiles('dead-profiles', { desktop: `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}\n` });
   const token = writeToken('dead-token');
-  const res = await runDoctor(['--config', config, '--models', models, '--token', token, '--no-dsh']);
+  const res = await runDoctor(['--config', config, '--profiles', profiles, '--token', token]);
   assert.equal(res.status, 1);
   assert.match(res.stdout, /\[error\] fail-closed/);
-  assert.match(res.stdout, /route: pi:deepseek guarded/);
+  assert.match(res.stdout, /route: dsh:desktop guarded/);
 });
 
-test('doctor exits 0 for a running, verified guard with a guarded Pi route', async (t) => {
+test('doctor exits 0 for a running, verified guard with a guarded DSH route', async (t) => {
   const port = await freePort();
   const tokenFile = writeToken('ok-token');
   const configPath = writeConfig('ok.json', guardConfig(port, { auditFile: tmpFile('ok-audit.jsonl', '') }));
   const guard = await startServer(loadConfig(configPath), { tokenFile });
   t.after(() => guard.close());
-  const models = modelsFile('ok-models.json', port);
+  const profiles = writeProfiles('ok-profiles', { desktop: `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}\n` });
 
-  const res = await runDoctor(['--config', configPath, '--models', models, '--token', tokenFile, '--no-dsh']);
+  const res = await runDoctor(['--config', configPath, '--profiles', profiles, '--token', tokenFile]);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /guard: up verified mode=mask/);
   assert.match(res.stdout, /findings: none/);
@@ -151,22 +159,6 @@ test('doctor reports config drift after the file is edited while the guard keeps
   assert.match(res.stdout, /\[warn\] config-drift/);
 });
 
-test('a Pi route on another guard port still counts as guarded', async (t) => {
-  // The Pi extension normally talks to its own instance (8788) while the DSH bundle listens on config.port:
-  // port-bound matching called that route `direct` and produced a false `unprotected` warning.
-  const port = await freePort();
-  const otherPort = await freePort();
-  const tokenFile = writeToken('other-port-token');
-  const configPath = writeConfig('other-port.json', guardConfig(port, { auditFile: tmpFile('other-port-audit.jsonl', '') }));
-  const guard = await startServer(loadConfig(configPath), { tokenFile });
-  t.after(() => guard.close());
-  const models = modelsFile('other-port-models.json', otherPort);
-  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--models', models, '--no-dsh']);
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.match(res.stdout, new RegExp('route: pi:deepseek guarded http://127.0.0.1:' + otherPort + '/r/deepseek/v1'));
-  assert.doesNotMatch(res.stdout, /unprotected/);
-});
-
 test('a DSH profile pointing at the guard counts as a guarded route', async (t) => {
   const port = await freePort();
   const tokenFile = writeToken('dsh-token');
@@ -177,7 +169,7 @@ test('a DSH profile pointing at the guard counts as a guarded route', async (t) 
   fs.mkdirSync(path.join(profiles, 'desktop'), { recursive: true });
   created.push(profiles);
   fs.writeFileSync(path.join(profiles, 'desktop', 'cordis.patch.yml'), `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}\n`);
-  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles]);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /route: dsh:desktop guarded/);
   assert.doesNotMatch(res.stdout, /unprotected/);
@@ -194,43 +186,9 @@ test('a profile port that only starts with config.port is not guarded', async (t
   created.push(profiles);
   fs.writeFileSync(path.join(profiles, 'desktop', 'cordis.patch.yml'), `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}0\n`);
 
-  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles]);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /route: dsh:desktop direct/);
-  assert.match(res.stdout, /\[warn\] unprotected/);
-});
-
-test('the Orca acp profile patch pointing at the guard counts as a guarded route', async (t) => {
-  const port = await freePort();
-  const tokenFile = writeToken('orca-token');
-  const configPath = writeConfig('orca.json', guardConfig(port, { auditFile: tmpFile('orca-audit.jsonl', '') }));
-  const guard = await startServer(loadConfig(configPath), { tokenFile });
-  t.after(() => guard.close());
-  const profiles = path.join(tmpDir, `${runId}-orca-profiles`);
-  fs.mkdirSync(path.join(profiles, 'acp'), { recursive: true });
-  created.push(profiles);
-  fs.writeFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), `- id: llm-deepseek\n  config:\n    baseURL: http://127.0.0.1:${port}\n`);
-
-  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.match(res.stdout, new RegExp('route: dsh:acp guarded http://127.0.0.1:' + port));
-  assert.doesNotMatch(res.stdout, /unprotected/);
-});
-
-test('an Orca acp patch pointing elsewhere is reported as unprotected', async (t) => {
-  const port = await freePort();
-  const tokenFile = writeToken('orca-direct-token');
-  const configPath = writeConfig('orca-direct.json', guardConfig(port, { auditFile: tmpFile('orca-direct-audit.jsonl', '') }));
-  const guard = await startServer(loadConfig(configPath), { tokenFile });
-  t.after(() => guard.close());
-  const profiles = path.join(tmpDir, `${runId}-orca-direct-profiles`);
-  fs.mkdirSync(path.join(profiles, 'acp'), { recursive: true });
-  created.push(profiles);
-  fs.writeFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), '- id: llm-deepseek\n  config:\n    baseURL: https://api.deepseek.com\n');
-
-  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.match(res.stdout, /route: dsh:acp direct https:\/\/api\.deepseek\.com/);
   assert.match(res.stdout, /\[warn\] unprotected/);
 });
 
@@ -240,13 +198,13 @@ test('doctor --json is machine-readable and never prints the token', async (t) =
   const configPath = writeConfig('json.json', guardConfig(port, { auditFile: tmpFile('json-audit.jsonl', '') }));
   const guard = await startServer(loadConfig(configPath), { tokenFile });
   t.after(() => guard.close());
-  const models = modelsFile('json-models.json', port);
+  const profiles = writeProfiles('json-profiles', { desktop: `llm-deepseek:\n  baseURL: http://127.0.0.1:${port}\n` });
 
-  const res = await runDoctor(['--config', configPath, '--models', models, '--token', tokenFile, '--no-dsh', '--json']);
+  const res = await runDoctor(['--config', configPath, '--profiles', profiles, '--token', tokenFile, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const parsed = JSON.parse(res.stdout);
   assert.equal(parsed.health.guard, true);
-  assert.equal(parsed.routes.some(r => r.route === 'pi:deepseek' && r.guarded), true);
+  assert.equal(parsed.routes.some(r => r.route === 'dsh:desktop' && r.guarded), true);
   assert.deepEqual(parsed.accountRoutes, []);
   assert.equal(typeof parsed.deepseekBaseUrl, 'boolean');
   assert.equal(parsed.protected, true, 'verified mask guard behind a guarded route');
@@ -257,12 +215,9 @@ test('doctor reports an account baseURL override and fails the check', async (t)
   const port = await freePort();
   const tokenFile = writeToken('account-cli-token');
   const configPath = writeConfig('account-cli.json', guardConfig(port, { auditFile: tmpFile('account-cli-audit.jsonl', '') }));
-  const profiles = path.join(tmpDir, `${runId}-account-cli-profiles`);
-  fs.mkdirSync(path.join(profiles, 'acp'), { recursive: true });
-  created.push(profiles);
-  fs.writeFileSync(path.join(profiles, 'acp', 'cordis.patch.yml'), '- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n');
+  const profiles = writeProfiles('account-cli-profiles', { desktop: '- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n' });
 
-  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--models', path.join(tmpDir, `${runId}-none.json`)]);
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles]);
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.match(res.stdout, /account: OVERRIDE/);
   assert.match(res.stdout, /account-guard-override/);
@@ -298,4 +253,191 @@ test('protectedState needs a verified mask guard behind a guarded route', () => 
   assert.equal(protectedState({ guard: false, mode: 'mask' }, routes), false);
   assert.equal(protectedState({ guard: true, mode: 'mask' }, [{ guarded: false }]), false);
   assert.equal(protectedState({ guard: true, mode: 'mask' }, []), false);
+});
+
+test('accountBaseURLInPatch flags only an Account row that owns a baseURL', () => {
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek\n  config:\n    baseURL: https://api.deepseek.com\n'), false);
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek-account\n  config:\n    baseURL: https://api.deepseek.com\n'), true);
+  assert.equal(accountBaseURLInPatch('- id: "llm-deepseek-account"\n  config:\n    baseURL: https://api.deepseek.com\n'), true);
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek-account\n  config:\n    enabled: true\n'), false);
+  assert.equal(accountBaseURLInPatch('- id: deepseek-account\n  config:\n    enabled: true\n- id: llm-deepseek\n  config:\n    baseURL: http://127.0.0.1:8787\n'), false);
+  assert.equal(accountBaseURLInPatch('- id: deepseek-account\n  config:\n    models:\n      - id: m\n    baseURL: https://account.deepseek.com\n'), true);
+  assert.equal(accountBaseURLInPatch('- id: llm-deepseek-account\n  config:\n    providers:\n      gw:\n        baseURL: https://gw.example\n'), false);
+  assert.equal(accountBaseURLInPatch('# comments\n[]\n'), false);
+});
+
+test('dshPatchRoutes reads real baseURL values, ignoring comments and decoding quotes', () => {
+  const port = 8787;
+  const direct = dshPatchRoutes('# old guard URL was http://127.0.0.1:' + port + '\nllm-deepseek:\n  baseURL: "https://api.example.invalid" # direct value\n', 'dsh:work', port);
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].route, 'dsh:work');
+  assert.equal(direct[0].baseURL, 'https://api.example.invalid');
+  assert.equal(direct[0].guarded, false);
+
+  const quoted = dshPatchRoutes([
+    '- id: llm-deepseek',
+    '  config:',
+    '    baseURL: "http://127.0.0.1:' + port + '" # trailing comment',
+    '- id: llm-pi-ai-team-gateway',
+    "  name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '  config:',
+    '    provider: team-gateway',
+    '    api: openai-completions',
+    '    baseURL: "http://[::1]:' + port + '/v1" # trailing comment',
+  ].join('\n'), 'dsh:work', port);
+  assert.deepEqual(quoted.map(r => [r.route, r.guarded]), [
+    ['dsh:work:llm-deepseek', true],
+    ['dsh:work:llm-pi-ai-team-gateway', true],
+  ]);
+});
+
+test('dshPatchRoutes normalises loopback and accepts named routes on another port only with the right path', () => {
+  const routes = dshPatchRoutes([
+    '- id: llm-deepseek',
+    '  config:',
+    '    baseURL: http://localhost:8787/',
+    '- id: llm-pi-ai-other',
+    "  name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '  config:',
+    '    provider: other',
+    '    api: openai-completions',
+    '    baseURL: http://127.0.0.1:9999/r/other/v1/',
+    '- id: llm-pi-ai-wrong',
+    "  name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '  config:',
+    '    provider: wrong',
+    '    api: openai-completions',
+    '    baseURL: http://127.0.0.1:9999/r/other',
+  ].join('\n'), 'dsh:work', 8787);
+  assert.deepEqual(routes.map(r => [r.route, r.guarded]), [
+    ['dsh:work:llm-deepseek', true],
+    ['dsh:work:llm-pi-ai-other', true],
+    ['dsh:work:llm-pi-ai-wrong', false],
+  ]);
+  assert.equal(routes[2].wrongPath, true);
+});
+
+test('dshPatchRoutes reads nested insert rows and dict providers', () => {
+  const routes = dshPatchRoutes([
+    '- insert:',
+    '    - id: llm-deepseek',
+    '      config:',
+    '        baseURL: http://127.0.0.1:8787',
+    '- id: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      gw:',
+    '        api: openai-completions',
+    '        baseURL: http://127.0.0.1:8787/v1',
+  ].join('\n'), 'dsh:work', 8787);
+  assert.deepEqual(routes.map(r => [r.route, r.protocol, r.guarded]), [
+    ['dsh:work:llm-deepseek', 'anthropic', true],
+    ['dsh:work:llm-pi-ai:gw', 'openai', true],
+  ]);
+});
+
+test('doctor ignores a guard URL in a comment and reports the real direct route', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('comment-token');
+  const configPath = writeConfig('comment.json', guardConfig(port, { auditFile: tmpFile('comment-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const profiles = writeProfiles('comment-profiles', { desktop: '# old guard URL was http://127.0.0.1:' + port + '\nllm-deepseek:\n  baseURL: "https://api.example.invalid" # direct\n' });
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.protected, false);
+  assert.equal(parsed.routes.length, 1);
+  assert.equal(parsed.routes[0].baseURL, 'https://api.example.invalid');
+  assert.equal(parsed.routes[0].guarded, false);
+  assert.equal(parsed.findings.some(f => f.code === 'unprotected'), true);
+  assert.equal(parsed.findings.some(f => f.code === 'fail-closed'), false);
+});
+
+test('doctor shows guarded and direct DSH rows separately', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('rows-token');
+  const configPath = writeConfig('rows.json', guardConfig(port, { auditFile: tmpFile('rows-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const patch = [
+    '- id: llm-deepseek',
+    '  config:',
+    '    baseURL: http://127.0.0.1:' + port,
+    '- id: llm-pi-ai-team-gateway',
+    "  name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '  config:',
+    '    provider: team-gateway',
+    '    api: openai-completions',
+    '    baseURL: https://gateway.example/v1',
+  ].join('\n');
+  const profiles = writeProfiles('rows-profiles', { desktop: patch });
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.routes.length, 2);
+  const byRoute = Object.fromEntries(parsed.routes.map(r => [r.route, r]));
+  assert.equal(byRoute['dsh:desktop:llm-deepseek'].guarded, true);
+  assert.equal(byRoute['dsh:desktop:llm-pi-ai-team-gateway'].guarded, false);
+  assert.equal(parsed.protected, true);
+  assert.equal(parsed.findings.some(f => f.code === 'unprotected'), false);
+});
+
+test('doctor --no-dsh reports routes as unknown, not unprotected', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('unknown-token');
+  const configPath = writeConfig('unknown.json', guardConfig(port, { auditFile: tmpFile('unknown-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--no-dsh', '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.routes, null);
+  assert.equal(parsed.protected, null);
+  assert.equal(parsed.findings.some(f => f.code === 'routes-unknown' && f.severity === 'info'), true);
+  assert.equal(parsed.findings.some(f => f.code === 'unprotected'), false);
+});
+
+test('dshPatchRoutes skips YAML block scalar bodies and keeps following route rows', () => {
+  const port = 8787;
+  for (const indicator of ['|', '>', '|-', '|+', '>-']) {
+    const text = [
+      '- id: prompt',
+      '  config:',
+      '    section: ' + indicator,
+      '      line1',
+      '      line2',
+      '',
+      '- id: llm-deepseek',
+      '  config:',
+      '    baseURL: http://127.0.0.1:' + port,
+    ].join('\n');
+    const routes = dshPatchRoutes(text, 'dsh:work', port);
+    assert.deepEqual(routes.map(r => [r.route, r.guarded]), [['dsh:work:llm-deepseek', true]], indicator);
+  }
+});
+
+test('doctor reports unknown routes when the profiles directory is missing or unreadable', async (t) => {
+  const port = await freePort();
+  const tokenFile = writeToken('profiles-unknown-token');
+  const configPath = writeConfig('profiles-unknown.json', guardConfig(port, { auditFile: tmpFile('profiles-unknown-audit.jsonl', '') }));
+  const guard = await startServer(loadConfig(configPath), { tokenFile });
+  t.after(() => guard.close());
+  const check = async profiles => {
+    const res = await runDoctor(['--config', configPath, '--token', tokenFile, '--profiles', profiles, '--json']);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.routes, null);
+    assert.equal(parsed.protected, null);
+    assert.equal(parsed.findings.some(f => f.code === 'routes-unknown' && f.severity === 'info'), true);
+    assert.equal(parsed.findings.some(f => f.code === 'unprotected'), false);
+  };
+  await check(path.join(tmpDir, `${runId}-absent-profiles`));
+  if (hasPosixModes && process.getuid?.() !== 0) {
+    const unreadable = path.join(tmpDir, `${runId}-unreadable-profiles`);
+    fs.mkdirSync(unreadable, { recursive: true });
+    created.push(unreadable);
+    fs.chmodSync(unreadable, 0o000);
+    try { await check(unreadable); } finally { fs.chmodSync(unreadable, 0o700); }
+  }
 });

@@ -77,8 +77,8 @@ export function readRowConfigs(ctx) {
     const editor = ctx.get('configEditor');
     if (!editor) return null;
     // configuration() separates the profile's own override from inherited layers - overridePlan needs both.
-    if (typeof editor.configuration === 'function') return editor.configuration().map(c => ({ id: c.entry.options.id, config: c.entry.options.config, override: c.override }));
-    return editor.entries().map(e => ({ id: e.options.id, config: e.options.config, override: e.options.config }));
+    if (typeof editor.configuration === 'function') return editor.configuration().map(c => ({ id: c.entry.options.id, name: c.entry.options.name, config: c.entry.options.config, override: c.override }));
+    return editor.entries().map(e => ({ id: e.options.id, name: e.options.name, config: e.options.config, override: e.options.config }));
   } catch { return null; }
 }
 

@@ -4,10 +4,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
 import { startServer } from '../src/server.js';
 import { normalizeConfig } from '../src/config.js';
-import { assertMode } from './support/platform.js';
 
 // Named upstreams: /r/<name>/... must select the configured provider, never the protocol default.
 const HOST = '127.0.0.1';
@@ -222,51 +220,6 @@ test('encoded separators stay rejected under a route prefix', async () => {
 });
 
 
-test('pi-routes helper applies routes and restores direct endpoints', (t) => {
-  const dir = fs.mkdtempSync(path.join(tmpDir, 'pi-routes-'));
-  const models = path.join(dir, 'models.json');
-  const state = path.join(dir, 'state.json');
-  const config = path.join(dir, 'config.json');
-  fs.writeFileSync(models, JSON.stringify({ providers: { deepseek: {} } }));
-  fs.writeFileSync(config, JSON.stringify({ port: 8787, routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com', piProvider: 'deepseek' } } }));
-  const helper = path.join(here, '..', 'scripts', 'pi-routes.mjs');
-  const run = (...args) => spawnSync(process.execPath, [helper, ...args, '--config', config, '--models', models, '--state', state], { encoding: 'utf8' });
-  const applied = run('apply');
-  assert.equal(applied.status, 0, applied.stderr);
-  const proxied = JSON.parse(fs.readFileSync(models, 'utf8'));
-  assert.equal(proxied.providers.deepseek.baseUrl, 'http://127.0.0.1:8787/r/deepseek/v1');
-  assertMode(t, models + '.guard-backup', 0o600, 'backup is not world-readable');
-  assert.ok(fs.existsSync(state));
-  const off = run('off');
-  assert.equal(off.status, 0, off.stderr);
-  const restored = JSON.parse(fs.readFileSync(models, 'utf8'));
-  assert.equal(restored.providers.deepseek, undefined, 'provider created by apply is removed');
-  assert.ok(fs.existsSync(state), 'state survives off so the next apply keeps the same port');
-  assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).active, false);
-  const reapplied = run('apply');
-  assert.equal(reapplied.status, 0, reapplied.stderr);
-  assert.equal(JSON.parse(fs.readFileSync(models, 'utf8')).providers.deepseek.baseUrl, 'http://127.0.0.1:8787/r/deepseek/v1');
-  assert.equal(run('off').status, 0);
-  assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).active, false);
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
-test('pi-routes helper dry-run writes nothing', () => {
-  const dir = fs.mkdtempSync(path.join(tmpDir, 'pi-dry-'));
-  const models = path.join(dir, 'models.json');
-  const state = path.join(dir, 'state.json');
-  const config = path.join(dir, 'config.json');
-  const original = JSON.stringify({ providers: { deepseek: {} } });
-  fs.writeFileSync(models, original);
-  fs.writeFileSync(config, JSON.stringify({ port: 8787, routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com', piProvider: 'deepseek' } } }));
-  const helper = path.join(here, '..', 'scripts', 'pi-routes.mjs');
-  const res = spawnSync(process.execPath, [helper, 'apply', '--dry-run', '--config', config, '--models', models, '--state', state], { encoding: 'utf8' });
-  assert.equal(res.status, 0, res.stderr);
-  assert.equal(fs.readFileSync(models, 'utf8'), original);
-  assert.equal(fs.existsSync(state), false);
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
 test('config: routes are validated and trailing slashes normalized', () => {
   const ok = name => ({ protocol: 'openai', baseURL: 'https://example.com/' });
   assert.throws(() => normalizeConfig(baseConfig({ routes: { Bad: ok() } })), /route name/);
@@ -274,7 +227,6 @@ test('config: routes are validated and trailing slashes normalized', () => {
   assert.throws(() => normalizeConfig(baseConfig({ routes: [] })), /routes must be an object/);
   assert.throws(() => normalizeConfig(baseConfig({ routes: { a: { protocol: 'grpc', baseURL: 'https://example.com' } } })), /protocol/);
   assert.throws(() => normalizeConfig(baseConfig({ routes: { a: { protocol: 'openai', baseURL: 'ftp://example.com' } } })), /http/);
-  assert.throws(() => normalizeConfig(baseConfig({ routes: { a: { protocol: 'openai', baseURL: 'https://example.com', piProvider: '' } } })), /piProvider/);
   assert.throws(() => normalizeConfig(baseConfig({ maxInFlightBytes: 0 })), /maxInFlightBytes/);
   const normalized = normalizeConfig(baseConfig({ routes: { deepseek: { protocol: 'openai', baseURL: 'https://api.deepseek.com/' } } }));
   assert.equal(normalized.routes.deepseek.baseURL, 'https://api.deepseek.com');

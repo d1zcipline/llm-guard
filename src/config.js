@@ -152,7 +152,6 @@ export function normalizeConfig(cfg) {
       if (!route || typeof route !== 'object' || Array.isArray(route)) throw new Error('config: routes.' + name + ' must be an object');
       if (route.protocol !== 'openai' && route.protocol !== 'anthropic') throw new Error('config: routes.' + name + '.protocol must be openai or anthropic');
       requireUrl(route.baseURL, 'routes.' + name + '.baseURL');
-      if (route.piProvider !== undefined) requireString(route.piProvider, 'routes.' + name + '.piProvider must be a non-empty string');
       // Clients append /models or /chat/completions themselves; a trailing slash would produce a double slash upstream.
       routes[name] = { ...route, baseURL: route.baseURL.replace(/\/+$/, '') };
     }

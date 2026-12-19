@@ -20,8 +20,6 @@
     "icon.svg",
     "config.example.json",
     "scripts",
-    "pi-extension",
-    "orca-plugin",
     "Makefile",
     "AGENTS.md",
     "README.md",
@@ -30,12 +28,6 @@
   ],
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.20.0-alpha.1"
-  },
-  "pi": {
-    "extensions": [
-      "./pi-extension/index.ts"
-    ],
-    "changelogPath": "./CHANGELOG.md"
   },
   "dsh": {
     "bundle": {
@@ -52,7 +44,6 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "pi-routes": "node scripts/pi-routes.mjs",
     "test": "node scripts/test.mjs",
     "test:all": "node scripts/test.mjs --all",
     "test:strict": "node scripts/test.mjs --strict",

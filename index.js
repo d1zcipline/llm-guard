@@ -47,7 +47,7 @@ function loadPluginConfig(configPath) {
     if (e?.code === 'ENOENT') {
       throw new Error('llm-guard: config file not found: ' + (configPath ?? path.join(packageDir, 'config.json')) + '; copy config.example.json to config.json in ' + packageDir + ', or set configPath in the plugin row');
     }
-    if (e instanceof SyntaxError || /JSON/i.test(String(e?.message))) {
+    if (e instanceof SyntaxError) {
       throw new Error('config ' + (configPath ?? '(default config.json)') + ': invalid JSON (file contents are not logged)');
     }
     throw e;
@@ -92,7 +92,7 @@ export function guardToolDefinition({ configPath, readConfigs, tokenFile, getEdi
       properties: {
         action: { type: 'string', enum: ['status', 'doctor', 'init-config', 'apply-overrides', 'remove-overrides'], description: 'Operation to perform.' },
         configPath: { type: 'string', description: 'Guard config.json path; relative paths resolve from the llm-guard package directory. Omit for the plugin row configPath or the package default.' },
-        routes: { type: 'array', items: { type: 'string' }, description: 'Route ids for apply-overrides: llm-deepseek, llm-pi-ai:<provider>. Omit for all configurable routes; guarded routes and unknown protocols are skipped.' },
+        routes: { type: 'array', items: { type: 'string' }, description: 'Route ids for apply-overrides: llm-deepseek, llm-pi-ai:<provider>, or a pi-ai provider-row id. Omit for all configurable routes; guarded routes and unknown protocols are skipped.' },
       },
       required: ['action'],
     },
@@ -233,7 +233,7 @@ export async function apply(ctx, config = {}) {
   try {
     const cfg = loadPluginConfig(resolveConfigPath(configPathOf(row)));
     const routes = routeSummary(readRowConfigs(ctx), cfg.port);
-    if (routes.length && !routes.some(r => r.guarded)) {
+    if (routes?.length && !routes.some(r => r.guarded)) {
       logger.warn('llm-guard is running on 127.0.0.1:%d but no provider route points at it; API traffic is NOT masked', cfg.port);
     }
   } catch { /* diagnostics only: a config problem already failed activation above */ }

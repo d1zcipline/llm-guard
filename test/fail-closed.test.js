@@ -31,6 +31,8 @@ test('protection requires a verified mask-mode guard behind a guarded route', ()
   assert.equal(protectedState({ guard: true, mode: 'audit' }, [{ guarded: true }]), false);
   assert.equal(protectedState({ guard: true, mode: 'mask' }, [{ guarded: false }]), false);
   assert.equal(protectedState(null, [{ guarded: true }]), false);
+  assert.equal(protectedState({ guard: true, mode: 'mask' }, null), null);
+  assert.equal(protectedState(null, null), null);
 });
 
 // The proxy must never know a direct provider URL: the only upstreams come from config.json, so a dead guard cannot

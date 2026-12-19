@@ -74,3 +74,50 @@ test('G2: openai data: URL with an image media type stays opaque', () => {
   const masked = maskOpenAIRequest(body, new Vault(), cfg, []);
   assert.equal(masked.messages[0].content[0].image_url.url, url);
 });
+
+// F-10(a): MIME parameters (`text/plain; charset=utf-8`) made the whole attachment opaque.
+test('F-10: textual media types with parameters are decoded and masked', () => {
+  for (const [mediaType, text, type, secret] of [
+    ['text/plain; charset=utf-8', 'AWS_ACCESS_KEY_ID=' + AWS + '\n', 'AWS', AWS],
+    ['text/plain; charset=UTF-8; format=flowed', 'PASSWORD="my super secret pass"', 'GENERIC_ASSIGN', 'my super secret pass'],
+    ['application/json; charset=utf-8', JSON.stringify({ password: 'my super secret pass' }), 'GENERIC_ASSIGN', 'my super secret pass'],
+    ['application/json;charset=utf-8', JSON.stringify({ token: 'another long secret token' }), 'GENERIC_ASSIGN', 'another long secret token'],
+  ]) {
+    const body = anthropicDocument(mediaType, text);
+    const det = [];
+    const masked = maskAnthropicRequest(body, new Vault(), cfg, det);
+    const data = masked.messages[0].content[0].source.data;
+    const decoded = unb64(data);
+    assert.ok(!JSON.stringify(masked).includes(secret), mediaType);
+    assert.match(decoded, placeholder, mediaType);
+    assert.ok(det.some(d => d.type === type), mediaType + ' detection: ' + JSON.stringify(det));
+  }
+});
+
+test('F-10: OpenAI data: URL with charset parameter is still textual and masked', () => {
+  const text = '{"password":"my super secret pass"}';
+  const url = 'data:application/json; charset=utf-8;base64,' + b64(text);
+  const body = { model: 'm', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] };
+  const det = [];
+  const masked = maskOpenAIRequest(body, new Vault(), cfg, det);
+  const out = masked.messages[0].content[0].image_url.url;
+  assert.ok(!JSON.stringify(masked).includes('my super secret pass'));
+  assert.match(unb64(out.split(',')[1]), placeholder);
+  assert.ok(det.some(d => d.type === 'GENERIC_ASSIGN'));
+});
+
+// F-10(b): oversized textual payloads must not pass upstream unscanned. Fail-closed: throw so the
+// server rejects the request (500 guard detector error) instead of forwarding the base64 payload.
+test('F-10: textual base64 attachment over 8 MiB fails closed instead of silent skip', () => {
+  const big = 'AWS_ACCESS_KEY_ID=' + AWS + '\n' + 'a'.repeat(6.2 * 1024 * 1024);
+  const data = b64(big);
+  assert.ok(data.length > 8 * 1024 * 1024, 'fixture must exceed the old 8 MiB base64 cap');
+  const body = anthropicDocument('text/plain; charset=utf-8', 'unused');
+  body.messages[0].content[0].source.data = data;
+  const det = [];
+  assert.throws(() => maskAnthropicRequest(body, new Vault(), cfg, det),
+    e => e.code === 'ATTACHMENT_LIMIT', 'large Anthropic text attachment must block the request');
+  const oa = { model: 'm', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:text/plain;base64,' + data } }] }] };
+  assert.throws(() => maskOpenAIRequest(oa, new Vault(), cfg, []),
+    e => e.code === 'ATTACHMENT_LIMIT', 'large OpenAI textual data URL must block the request');
+});

@@ -67,6 +67,13 @@ function allowRegex(entry) {
   return re;
 }
 
+export function isAllowlisted(value, cfg) {
+  for (const a of cfg?.allowlist || []) {
+    if (typeof a === 'string' ? value.includes(a) : allowRegex(a).test(value)) return true;
+  }
+  return false;
+}
+
 const normCharCache = new Map();
 function normalizedChar(cp) {
   if (cp >= 0xff01 && cp <= 0xff5e) return String.fromCharCode(cp - 0xfee0);
@@ -333,11 +340,10 @@ function finishSpans(spans, text, vault, cfg, phRanges) {
       else if (start < s.end) list.push({ start, end: s.end, type: s.type, priority: s.priority });
     }
   }
-  const allow = cfg?.allowlist || [];
   const filtered = [];
   for (const s of list) {
     s.value = text.slice(s.start, s.end);
-    if (allow.some(a => typeof a === 'string' ? s.value.includes(a) : allowRegex(a).test(s.value))) continue;
+    if (isAllowlisted(s.value, cfg)) continue;
     filtered.push(s);
   }
   filtered.sort((a, b) => (a.priority - b.priority) || (b.end - b.start) - (a.end - a.start) || a.start - b.start);

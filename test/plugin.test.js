@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply, rowConfig, startHealthWatchdog } from '../index.js';
 import { startServer } from '../src/server.js';
+import { hasPosixModes } from './support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageDir = path.join(here, '..');
@@ -316,6 +317,25 @@ test('does not leak config file contents into a JSON parse error', async () => {
     assert.ok(!err.message.includes('TOPSECRET'), 'error must not quote the file');
     return true;
   });
+});
+
+test('permission errors reading config are not reported as invalid JSON', {
+  skip: !hasPosixModes || process.getuid?.() === 0 ? 'requires POSIX permissions as a non-root user' : false,
+}, async () => {
+  const file = path.join(tmpDir, `${runId}-json-permission.json`);
+  fs.writeFileSync(file, '{ "port": 8787 }');
+  fs.chmodSync(file, 0o000);
+  try {
+    await assert.rejects(apply(fakeCtx(), { configPath: file }), err => {
+      assert.equal(err.code, 'EACCES');
+      assert.ok(!/invalid JSON/i.test(err.message), 'a permission error must not be relabelled as invalid JSON');
+      assert.match(err.message, /EACCES|permission denied/i);
+      return true;
+    });
+  } finally {
+    fs.chmodSync(file, 0o600);
+    fs.rmSync(file, { force: true });
+  }
 });
 
 // Regression P2-8: a throwing log exporter used to leave a listening server that no lifecycle owned.

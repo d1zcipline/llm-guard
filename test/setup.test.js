@@ -24,7 +24,7 @@ function tmpPath(name) {
 }
 
 function runSetup(args) {
-  return spawnSync(process.execPath, [setupScript, ...args], { encoding: 'utf8', input: '', env: { ...process.env, PI_CODING_AGENT_DIR: tmpPath('agent') } });
+  return spawnSync(process.execPath, [setupScript, ...args], { encoding: 'utf8', input: '' });
 }
 
 test('setup writes a validated config from flags', (t) => {

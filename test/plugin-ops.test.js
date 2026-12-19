@@ -6,7 +6,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply, initConfig, routeSummary, doctorFindings, guardStatus, guardToolDefinition, Config, configPathOf } from '../index.js';
-import { overridePlan, accountRoutes, isAccountRoute, applyOverrides, removeOverrides } from '../src/overrides.js';
+import { overridePlan, accountRoutes, isAccountRoute, applyOverrides, removeOverrides, guardedUrl } from '../src/overrides.js';
+import { protectedState } from '../src/doctor.js';
 import { assertMode } from './support/platform.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -95,8 +96,8 @@ test('routeSummary marks only guard-pointing provider routes as guarded', () => 
     ['llm-pi-ai:gw', true],
     ['llm-pi-ai:direct', false],
   ]);
-  assert.deepEqual(routeSummary(null, PORT), []);
-  assert.deepEqual(routeSummary([{ id: 'llm-deepseek', config: {} }], PORT), [{ route: 'llm-deepseek', baseURL: null, guarded: false }]);
+  assert.equal(routeSummary(null, PORT), null);
+  assert.deepEqual(routeSummary([{ id: 'llm-deepseek', config: {} }], PORT), [{ route: 'llm-deepseek', baseURL: null, protocol: 'anthropic', guarded: false }]);
 });
 
 test('routeSummary accepts a named /r/ guard route on any port', () => {
@@ -257,8 +258,8 @@ function mockEditor(rows) {
   const edits = [];
   return {
     edits,
-    entries: () => Object.keys(rows).map(id => ({ options: { id, name: id, config: rows[id].config } })),
-    configuration: () => Object.keys(rows).map(id => ({ entry: { options: { id, config: rows[id].config } }, inherited: rows[id].inherited ?? {}, override: rows[id].override ?? {} })),
+    entries: () => Object.keys(rows).map(id => ({ options: { id, name: rows[id].name ?? id, config: rows[id].config } })),
+    configuration: () => Object.keys(rows).map(id => ({ entry: { options: { id, name: rows[id].name ?? id, config: rows[id].config } }, inherited: rows[id].inherited ?? {}, override: rows[id].override ?? {} })),
     async edit(entry, change) {
       const r = rows[entry.options.id];
       if (r.failEdit) throw new Error('higher layer overrides this entry');
@@ -269,7 +270,7 @@ function mockEditor(rows) {
     },
   };
 }
-const configsOf = editor => editor.configuration().map(c => ({ id: c.entry.options.id, config: c.entry.options.config, override: c.override }));
+const configsOf = editor => editor.configuration().map(c => ({ id: c.entry.options.id, name: c.entry.options.name, config: c.entry.options.config, override: c.override }));
 
 function overrideRows() {
   return {
@@ -451,5 +452,328 @@ test('llm_guard tool: override actions need an editor and report its errors', as
   assert.deepEqual(res.applied, ['llm-pi-ai:gw']);
   const back = await tool.execute({ action: 'remove-overrides' });
   assert.deepEqual(back.restored, ['llm-pi-ai:gw']);
+  fs.rmSync(stateFile, { force: true });
+});
+
+// --- DSH integration fixes: mixed hosts, protocol-aware paths, provider rows, unknown routes ---
+const PROVIDER_ROW = '@deepseek-ai/dsh-llm-pi-ai/provider';
+
+test('guardedUrl requires the protocol-specific path on the guard port and named routes', () => {
+  assert.equal(guardedUrl(ROOT, PORT, 'anthropic'), true);
+  assert.equal(guardedUrl(`${ROOT}/`, PORT, 'anthropic'), true);
+  assert.equal(guardedUrl(`${ROOT}/v1`, PORT, 'anthropic'), false);
+  assert.equal(guardedUrl(`${ROOT}/v1`, PORT, 'openai'), true);
+  assert.equal(guardedUrl(`${ROOT}/v1/`, PORT, 'openai'), true);
+  assert.equal(guardedUrl(ROOT, PORT, 'openai'), false);
+  assert.equal(guardedUrl(`http://localhost:${PORT}`, PORT, 'anthropic'), true);
+  assert.equal(guardedUrl(`http://[::1]:${PORT}/v1`, PORT, 'openai'), true);
+  assert.equal(guardedUrl(`http://127.0.0.1:${PORT + 1}`, PORT, 'anthropic'), false);
+  assert.equal(guardedUrl('http://127.0.0.1:9001/r/deepseek', PORT, 'anthropic'), true);
+  assert.equal(guardedUrl('http://127.0.0.1:9001/r/deepseek', PORT, 'openai'), false);
+  assert.equal(guardedUrl('http://127.0.0.1:9001/r/deepseek/v1', PORT, 'openai'), true);
+  assert.equal(guardedUrl('http://127.0.0.1:9001/r/deepseek/v1', PORT, 'anthropic'), false);
+  assert.equal(guardedUrl(ROOT, PORT, null), true);
+  assert.equal(guardedUrl(`${ROOT}/v1`, PORT, null), true);
+  assert.equal(guardedUrl(`${ROOT}/v2`, PORT, null), false);
+});
+
+test('routeSummary checks protocol paths and never marks responses or wrong paths guarded', () => {
+  const routes = routeSummary([
+    { id: 'llm-deepseek', config: { baseURL: `${ROOT}/v1` } },
+    { id: 'llm-pi-ai', config: { providers: {
+      anthOk: { api: 'anthropic-messages', baseURL: ROOT },
+      openaiWrong: { api: 'openai-completions', baseURL: ROOT },
+      responses: { api: 'openai-responses', baseURL: `${ROOT}/v1` },
+      openaiOk: { api: 'openai-completions', baseURL: `${ROOT}/v1` },
+    } } },
+  ], PORT);
+  const by = Object.fromEntries(routes.map(r => [r.route, r]));
+  assert.equal(by['llm-deepseek'].guarded, false);
+  assert.equal(by['llm-deepseek'].wrongPath, true);
+  assert.equal(by['llm-pi-ai:anthOk'].guarded, true);
+  assert.equal(by['llm-pi-ai:openaiWrong'].guarded, false);
+  assert.equal(by['llm-pi-ai:openaiWrong'].wrongPath, true);
+  assert.equal(by['llm-pi-ai:responses'].guarded, false);
+  assert.equal(by['llm-pi-ai:responses'].wrongPath, undefined);
+  assert.equal(by['llm-pi-ai:openaiOk'].guarded, true);
+});
+
+test('overridePlan skips the whole protocol group for missing, empty or invalid baseURL', () => {
+  for (const api of ['openai-completions', 'anthropic-messages']) {
+    const base = api === 'anthropic-messages' ? 'https://a.example/anthropic' : 'https://a.example/v1';
+    const rows = [{ id: 'llm-pi-ai', config: { providers: {
+      explicit: { api, baseURL: base },
+      missing: { api },
+      empty: { api, baseURL: '' },
+      invalid: { api, baseURL: 'not a url' },
+    } }, override: {} }];
+    const plan = overridePlan(rows, PORT);
+    assert.equal(plan.length, 4);
+    for (const p of plan) assert.match(p.skip, /baseURL/);
+    assert.equal(plan.filter(p => !p.skip).length, 0, 'no provider may be routed through a shared upstream');
+  }
+  const twoMissing = [{ id: 'llm-pi-ai', config: { providers: {
+    a: { api: 'openai-completions' },
+    b: { api: 'openai-completions' },
+  } }, override: {} }];
+  const plan = overridePlan(twoMissing, PORT);
+  assert.equal(plan.length, 2);
+  for (const p of plan) assert.match(p.skip, /baseURL/);
+  assert.equal(plan.filter(p => !p.skip).length, 0);
+});
+
+test('overridePlan uses the effective inherited/override baseURL when grouping hosts', () => {
+  const inheritedOnly = {
+    'llm-pi-ai': {
+      config: { providers: {
+        a: { api: 'openai-completions', baseURL: 'https://inherited.example/v1' },
+        b: { api: 'openai-completions', baseURL: 'https://inherited.example/v1' },
+      } },
+      inherited: { providers: {
+        a: { api: 'openai-completions', baseURL: 'https://inherited.example/v1' },
+        b: { api: 'openai-completions', baseURL: 'https://inherited.example/v1' },
+      } },
+      override: {},
+    },
+  };
+  const inheritedPlan = overridePlan(configsOf(mockEditor(inheritedOnly)), PORT);
+  assert.equal(inheritedPlan.length, 2);
+  for (const p of inheritedPlan) {
+    assert.equal(p.skip, undefined);
+    assert.equal(p.previous, 'https://inherited.example/v1');
+    assert.equal(p.own, false);
+    assert.equal(p.url, `${ROOT}/v1`);
+  }
+  const overrides = {
+    'llm-pi-ai': {
+      config: { providers: {
+        a: { api: 'openai-completions', baseURL: 'https://override.example/v1' },
+        b: { api: 'openai-completions', baseURL: 'https://override.example/v1' },
+      } },
+      inherited: { providers: {
+        a: { api: 'openai-completions', baseURL: 'https://inherited.example/v1' },
+        b: { api: 'openai-completions', baseURL: 'https://inherited.example/v1' },
+      } },
+      override: { providers: {
+        a: { api: 'openai-completions', baseURL: 'https://override.example/v1' },
+        b: { api: 'openai-completions', baseURL: 'https://override.example/v1' },
+      } },
+    },
+  };
+  const overridePlanResult = overridePlan(configsOf(mockEditor(overrides)), PORT);
+  assert.equal(overridePlanResult.length, 2);
+  for (const p of overridePlanResult) {
+    assert.equal(p.skip, undefined);
+    assert.equal(p.previous, 'https://override.example/v1');
+    assert.equal(p.own, true);
+  }
+});
+
+test('overridePlan skips openai-responses explicitly instead of routing it', () => {
+  const plan = overridePlan([{ id: 'llm-pi-ai', config: { providers: {
+    resp: { api: 'openai-responses', baseURL: 'https://api.openai.com/v1' },
+  } }, override: {} }], PORT);
+  assert.equal(plan.length, 1);
+  assert.match(plan[0].skip, /openai-responses/);
+  assert.match(plan[0].skip, /not supported/);
+  assert.equal(plan[0].url, undefined);
+  assert.equal(plan[0].protocol, undefined);
+});
+
+test('applyOverrides repairs routes whose guard URL has the wrong protocol path', async () => {
+  const stateFile = path.join(tmpDir, `${runId}-ov-wrongpath-a.json`);
+  const rows = { 'llm-deepseek': { config: { baseURL: `${ROOT}/v1` }, override: { baseURL: `${ROOT}/v1` } } };
+  const editor = mockEditor(rows);
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-deepseek']);
+  assert.equal(rows['llm-deepseek'].config.baseURL, ROOT);
+  fs.rmSync(stateFile, { force: true });
+  const stateFile2 = path.join(tmpDir, `${runId}-ov-wrongpath-b.json`);
+  const rows2 = { 'llm-pi-ai': { config: { providers: { gw: { api: 'openai-completions', baseURL: ROOT } } }, override: { providers: { gw: { api: 'openai-completions', baseURL: ROOT } } } } };
+  const editor2 = mockEditor(rows2);
+  const res2 = await applyOverrides({ editor: editor2, configs: configsOf(editor2), port: PORT, stateFile: stateFile2 });
+  assert.deepEqual(res2.applied, ['llm-pi-ai:gw']);
+  assert.equal(rows2['llm-pi-ai'].config.providers.gw.baseURL, `${ROOT}/v1`);
+  fs.rmSync(stateFile2, { force: true });
+});
+
+test('doctor flags wrong proxy paths as errors and never as protected', () => {
+  const routes = routeSummary([
+    { id: 'llm-deepseek', config: { baseURL: `${ROOT}/v1` } },
+    { id: 'llm-pi-ai', config: { providers: { gw: { api: 'openai-completions', baseURL: ROOT } } } },
+  ], PORT);
+  const findings = doctorFindings({ health: { guard: true, mode: 'mask', version: '2.2.0' }, cfg: { port: PORT, mode: 'mask' }, routes });
+  assert.equal(findings.filter(f => f.code === 'wrong-proxy-path' && f.severity === 'error').length, 2);
+  assert.equal(findings.some(f => f.code === 'unprotected'), false);
+  assert.equal(protectedState({ guard: true, mode: 'mask' }, routes), false);
+});
+
+test('routeSummary and overridePlan see pi-ai provider rows', () => {
+  const configs = [
+    { id: 'llm-pi-ai-team-gateway', name: PROVIDER_ROW, config: { provider: 'team-gateway', api: 'openai-completions', baseURL: `${ROOT}/v1` } },
+    { id: 'llm-pi-ai-direct', name: PROVIDER_ROW, config: { provider: 'direct', api: 'anthropic-messages', baseURL: 'https://direct.example/anthropic' } },
+    { id: 'llm-pi-ai-wrong', name: PROVIDER_ROW, config: { provider: 'wrong', api: 'anthropic-messages', baseURL: `${ROOT}/v1` } },
+  ];
+  const routes = routeSummary(configs, PORT);
+  assert.deepEqual(routes.map(r => [r.route, r.protocol, r.guarded]), [
+    ['llm-pi-ai-team-gateway', 'openai', true],
+    ['llm-pi-ai-direct', 'anthropic', false],
+    ['llm-pi-ai-wrong', 'anthropic', false],
+  ]);
+  assert.equal(routes[2].wrongPath, true);
+
+  const original = { provider: 'team-gateway', api: 'openai-completions', baseURL: 'https://gateway.team.example/v1', models: [{ id: 'team-large' }] };
+  const rows = { 'llm-pi-ai-team-gateway': { name: PROVIDER_ROW, config: structuredClone(original), override: structuredClone(original) } };
+  const editor = mockEditor(rows);
+  const plan = overridePlan(configsOf(editor), PORT);
+  assert.equal(plan.length, 1);
+  assert.deepEqual(plan[0], {
+    route: 'llm-pi-ai-team-gateway', entryId: 'llm-pi-ai-team-gateway', protocol: 'openai',
+    url: `${ROOT}/v1`, previous: 'https://gateway.team.example/v1', own: true,
+  });
+  const guarded = overridePlan([{ id: 'llm-pi-ai-team-gateway', name: PROVIDER_ROW, config: { provider: 'team-gateway', api: 'openai-completions', baseURL: `${ROOT}/v1` }, override: {} }], PORT);
+  assert.match(guarded[0].skip, /already guarded/);
+  const responses = overridePlan([{ id: 'llm-pi-ai-resp', name: PROVIDER_ROW, config: { provider: 'resp', api: 'openai-responses', baseURL: 'https://api.openai.com/v1' }, override: {} }], PORT);
+  assert.match(responses[0].skip, /openai-responses/);
+});
+
+test('applyOverrides and removeOverrides edit a provider row baseURL at the top level', async () => {
+  const original = { provider: 'team-gateway', api: 'openai-completions', baseURL: 'https://gateway.team.example/v1', models: [{ id: 'team-large' }] };
+  const rows = { 'llm-pi-ai-team-gateway': { name: PROVIDER_ROW, config: structuredClone(original), override: structuredClone(original) } };
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-provider-row.json`);
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-pi-ai-team-gateway']);
+  assert.equal(rows['llm-pi-ai-team-gateway'].config.baseURL, `${ROOT}/v1`);
+  assert.equal(rows['llm-pi-ai-team-gateway'].config.provider, 'team-gateway');
+  assert.equal(rows['llm-pi-ai-team-gateway'].config.api, 'openai-completions');
+  assert.deepEqual(rows['llm-pi-ai-team-gateway'].config.models, [{ id: 'team-large' }]);
+  assert.equal(rows['llm-pi-ai-team-gateway'].config.providers, undefined, 'no providers dict is created');
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state['llm-pi-ai-team-gateway'].previous, original.baseURL);
+  assert.equal(state['llm-pi-ai-team-gateway'].own, true);
+  const back = await removeOverrides({ editor, stateFile });
+  assert.deepEqual(back.restored, ['llm-pi-ai-team-gateway']);
+  assert.deepEqual(rows['llm-pi-ai-team-gateway'].config, original);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), {});
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('removeOverrides drops a provider row baseURL that the row override did not own', async () => {
+  const rows = {
+    'llm-pi-ai-catalog': {
+      name: PROVIDER_ROW,
+      config: { provider: 'catalog', api: 'openai-completions', baseURL: 'https://catalog.example/v1' },
+      inherited: { provider: 'catalog', api: 'openai-completions', baseURL: 'https://catalog.example/v1' },
+      override: { provider: 'catalog', api: 'openai-completions' },
+    },
+  };
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-provider-row-unowned.json`);
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-pi-ai-catalog']);
+  assert.equal(rows['llm-pi-ai-catalog'].config.baseURL, `${ROOT}/v1`);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['llm-pi-ai-catalog'].own, false);
+  await removeOverrides({ editor, stateFile });
+  assert.ok(!('baseURL' in rows['llm-pi-ai-catalog'].config), 'unowned baseURL is removed so the inherited value applies');
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('routeSummary/doctor/guardStatus represent unknown routes explicitly', async (t) => {
+  assert.equal(routeSummary(null, PORT), null);
+  assert.equal(routeSummary(undefined, PORT), null);
+  for (const health of [null, { guard: true, mode: 'mask', version: '2.2.0' }, { foreign: 'unauthenticated' }]) {
+    const findings = doctorFindings({ health, cfg: { port: PORT, mode: 'mask' }, routes: null });
+    assert.equal(findings.some(f => f.code === 'unprotected'), false);
+    assert.equal(findings.some(f => f.code === 'fail-closed' || f.code === 'stopped'), false);
+    const info = findings.find(f => f.code === 'routes-unknown');
+    assert.equal(info.severity, 'info');
+    assert.equal(info.message, 'configEditor unavailable; routes were not inspected');
+  }
+  assert.equal(protectedState({ guard: true, mode: 'mask' }, null), null);
+  assert.equal(protectedState(null, null), null);
+
+  const token = 'f'.repeat(64);
+  const stand = await fakeHealth({ ok: true, guard: 'llm-guard', mode: 'mask', version: '2.2.0' }, token);
+  t.after(() => stand.close());
+  const status = await guardStatus({ port: stand.port, token, configs: null });
+  assert.equal(status.health.guard, true);
+  assert.equal(status.routes, null);
+  assert.equal(status.protected, null);
+
+  fs.writeFileSync(tokenFile, token + '\n', { mode: 0o600 });
+  const cfgFile = writeOpsConfig('tool-unknown.json', stand.port);
+  const tool = guardToolDefinition({ configPath: cfgFile, readConfigs: () => null, tokenFile });
+  const toolStatus = await tool.execute({ action: 'status' });
+  assert.equal(toolStatus.routes, null);
+  assert.equal(toolStatus.protected, null);
+  const doctor = await tool.execute({ action: 'doctor' });
+  assert.equal(doctor.findings.some(f => f.code === 'unprotected'), false);
+  assert.ok(doctor.findings.some(f => f.code === 'routes-unknown' && f.severity === 'info'));
+});
+
+test('account detection rejects accounting-like provider ids but keeps real Account rows', () => {
+  assert.equal(isAccountRoute('llm-deepseek-account'), true);
+  assert.equal(isAccountRoute('deepseek-account'), true);
+  assert.equal(isAccountRoute('account'), true);
+  assert.equal(isAccountRoute('llm-pi-ai-accounting'), false);
+  const original = { provider: 'accounting', api: 'openai-completions', baseURL: 'https://accounting.example/v1' };
+  const row = { id: 'llm-pi-ai-accounting', name: PROVIDER_ROW, config: structuredClone(original), override: structuredClone(original) };
+  assert.deepEqual(routeSummary([row], PORT).map(r => r.route), ['llm-pi-ai-accounting']);
+  const plan = overridePlan([row], PORT);
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].route, 'llm-pi-ai-accounting');
+  assert.equal(plan[0].skip, undefined);
+  assert.equal(plan[0].url, `${ROOT}/v1`);
+});
+
+test('removeOverrides restores a provider row whose id contains a colon without touching the dict row', async () => {
+  const providerConfig = { provider: 'team', api: 'openai-completions', baseURL: 'https://shared.example/v1' };
+  const dictConfig = { providers: { gw: { api: 'openai-completions', baseURL: 'https://shared.example/v1' } } };
+  const rows = {
+    'llm-pi-ai:team': { name: PROVIDER_ROW, config: structuredClone(providerConfig), override: structuredClone(providerConfig) },
+    'llm-pi-ai': { config: structuredClone(dictConfig), override: structuredClone(dictConfig) },
+  };
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-colon-row.json`);
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-pi-ai:team', 'llm-pi-ai:gw']);
+  assert.equal(rows['llm-pi-ai:team'].config.baseURL, `${ROOT}/v1`);
+  assert.equal(rows['llm-pi-ai'].config.providers.gw.baseURL, `${ROOT}/v1`);
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state['llm-pi-ai:team'].entryId, 'llm-pi-ai:team');
+  assert.equal(state['llm-pi-ai:team'].provider, null);
+  assert.equal(state['llm-pi-ai:gw'].entryId, 'llm-pi-ai');
+  assert.equal(state['llm-pi-ai:gw'].provider, 'gw');
+  const back = await removeOverrides({ editor, stateFile });
+  assert.deepEqual(back.restored, ['llm-pi-ai:team', 'llm-pi-ai:gw']);
+  assert.deepEqual(rows['llm-pi-ai:team'].config, providerConfig);
+  assert.deepEqual(rows['llm-pi-ai'].config, dictConfig);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), {});
+  fs.rmSync(stateFile, { force: true });
+});
+
+test('applyOverrides keeps the original previous when a later manual value is a named guard URL', async () => {
+  const originalBase = 'https://gateway.example/v1';
+  const rows = {
+    'llm-pi-ai-team': {
+      name: PROVIDER_ROW,
+      config: { provider: 'team', api: 'openai-completions', baseURL: originalBase },
+      override: { provider: 'team', api: 'openai-completions', baseURL: originalBase },
+    },
+  };
+  const editor = mockEditor(rows);
+  const stateFile = path.join(tmpDir, `${runId}-ov-named-previous.json`);
+  await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.equal(rows['llm-pi-ai-team'].config.baseURL, `${ROOT}/v1`);
+  // A manual edit to a named guard URL with the wrong path is repaired, but must not overwrite the saved original.
+  rows['llm-pi-ai-team'].config.baseURL = 'http://127.0.0.1:9999/r/team';
+  rows['llm-pi-ai-team'].override.baseURL = 'http://127.0.0.1:9999/r/team';
+  const res = await applyOverrides({ editor, configs: configsOf(editor), port: PORT, stateFile });
+  assert.deepEqual(res.applied, ['llm-pi-ai-team']);
+  assert.equal(rows['llm-pi-ai-team'].config.baseURL, `${ROOT}/v1`);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['llm-pi-ai-team'].previous, originalBase);
+  await removeOverrides({ editor, stateFile });
+  assert.equal(rows['llm-pi-ai-team'].config.baseURL, originalBase);
   fs.rmSync(stateFile, { force: true });
 });
